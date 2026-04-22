@@ -1,8 +1,7 @@
 # File Sentinel — RAG System Optimization Plan
 
 **Date:** 2026-04-16  
-**Status:** Planning  
-**References:** ADR-016 (Memory Architecture), ADR-017 (AI Integration), [RAG-SYSTEM.md](architecture/RAG-SYSTEM.md)
+**Status:** Planning](architecture/RAG-SYSTEM.md)
 
 ---
 

@@ -16,6 +16,7 @@
     <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="Terminal.Gui" Version="1.19.0" />
+    <PackageReference Include="WolverineFx" Version="5.32.0" />
   </ItemGroup>
 
   <PropertyGroup>

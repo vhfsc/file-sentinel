@@ -1,13 +1,12 @@
 # File Sentinel — Skills Catalog
 
-**Date:** 2026-04-12  
-**References:** ADR-015 (AI Skills Standard)
+**Date:** 2026-04-12
 
 ---
 
 ## 1. Overview
 
-File Sentinel uses the **SKILL.md** standard (ADR-015) to define how each document type is classified, extracted, and stored. Skills are loaded at runtime via the `SkillRegistry` and drive the LLM prompts for structured data extraction.
+File Sentinel uses the **SKILL.md** standard  to define how each document type is classified, extracted, and stored. Skills are loaded at runtime via the `SkillRegistry` and drive the LLM prompts for structured data extraction.
 
 ### Skills Folder Structure
 
@@ -543,7 +542,7 @@ namespace FileSentinel.Application.Features.Skills.Services;
 
 /// <summary>
 /// Loads skills from the skills/ directory and provides them to processors.
-/// Skills are loaded lazily per ADR-015 progressive disclosure.
+/// Skills are loaded lazily progressive disclosure.
 /// </summary>
 public class FileSkillRegistry : ISkillRegistry
 {

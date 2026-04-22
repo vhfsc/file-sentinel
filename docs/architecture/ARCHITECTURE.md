@@ -1,7 +1,6 @@
 # File Sentinel — System Architecture
 
-**Date:** 2026-04-12  
-**References:** ADR-001 (Vertical Slice), ADR-006 (Wolverine Saga), ADR-014 (Multi-Agent Pipeline), ADR-017 (AI Integration)
+**Date:** 2026-04-12
 
 ---
 
@@ -115,7 +114,7 @@ public class FileProcessingSaga : Saga<FileProcessingState>
 
 > See [SKILLS-CATALOG.md](../skills/SKILLS-CATALOG.md) for all skill definitions
 
-Skills follow ADR-015 (SKILL.md standard). Each skill defines:
+Skills follow  (SKILL.md standard). Each skill defines:
 - What file type/document type it handles
 - LLM instructions for extraction
 - Expected output JSON schema
@@ -206,7 +205,7 @@ public class FileProcessingWorker : BackgroundService
 ## 3. Dependency Injection Registration
 
 ```csharp
-// Program.cs — following ADR-023 Options Pattern
+// Program.cs — following  Options Pattern
 public static class ServiceRegistration
 {
     public static IHostBuilder ConfigureFileSentinel(this IHostBuilder builder)
@@ -215,7 +214,7 @@ public static class ServiceRegistration
         {
             var config = context.Configuration;
             
-            // ── Options (ADR-023) ──
+            // ── Options  ──
             services.AddOptionsWithValidateOnStart<LlmOptions>()
                 .Bind(config.GetSection(LlmOptions.SectionName))
                 .ValidateDataAnnotations();
@@ -247,7 +246,7 @@ public static class ServiceRegistration
                 return factory.CreateEmbedding(options.Value);
             });
             
-            // ── GPU Gate (ADR-017) ──
+            // ── GPU Gate  ──
             services.AddSingleton<IGpuGate, GpuGate>();
             
             // ── Database ──
@@ -257,7 +256,7 @@ public static class ServiceRegistration
             // ── Vector Store ──
             services.AddSingleton<IVectorStore, SqliteVecStore>();
             
-            // ── Skills (ADR-015) ──
+            // ── Skills  ──
             services.AddSingleton<ISkillRegistry, SkillRegistry>();
             services.AddSingleton<ISkillDiscoveryService, SkillDiscoveryService>();
             
@@ -277,11 +276,11 @@ public static class ServiceRegistration
             services.AddSingleton<ISystemLoadMonitor, SystemLoadMonitor>();
             services.AddSingleton<IFileWatcherService, FileWatcherService>();
             
-            // ── Logging (ADR-007) ──
+            // ── Logging  ──
             services.AddSerilog();
         });
         
-        // ── Wolverine (ADR-001, ADR-006) ──
+        // ── Wolverine  ──
         builder.UseWolverine(opts =>
         {
             opts.Discovery.IncludeAssembly(typeof(ProcessFileCommand).Assembly);
@@ -547,7 +546,7 @@ public class ServiceOptions
 
 ## 6. Cross-Cutting Concerns
 
-### 6.1 Logging (ADR-007)
+### 6.1 Logging 
 
 Every file processing operation carries a correlation ID:
 
@@ -565,7 +564,7 @@ public class FileProcessingHandler
 }
 ```
 
-### 6.2 Error Handling (ADR-002, ADR-019)
+### 6.2 Error Handling 
 
 All handlers return `Result<T>`. No exception-based flow control:
 
@@ -585,7 +584,7 @@ public async Task<Result<ExtractionResult>> Handle(
 }
 ```
 
-### 6.3 GPU Gate (ADR-017)
+### 6.3 GPU Gate 
 
 All LLM calls go through the GPU gate to prevent VRAM thrashing:
 

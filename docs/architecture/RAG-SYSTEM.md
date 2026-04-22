@@ -1,7 +1,6 @@
 # File Sentinel — RAG System Design
 
-**Date:** 2026-04-12  
-**References:** ADR-016 (Memory Architecture), ADR-017 (AI Integration)
+**Date:** 2026-04-12
 
 ---
 

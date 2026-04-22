@@ -1,7 +1,6 @@
 # File Sentinel — File Processing Pipeline (Wolverine Saga)
 
-**Date:** 2026-04-12  
-**References:** ADR-006 (Wolverine Saga), ADR-015 (Skills), ADR-002 (Result Pattern)
+**Date:** 2026-04-12
 
 ---
 
@@ -819,7 +818,7 @@ public class ExtractStructuredDataHandler
     {
         try
         {
-            // Load the skill-specific instructions (ADR-015 progressive disclosure L2)
+            // Load the skill-specific instructions 
             var skillInstructions = _skills.GetInstructions(command.SkillName);
 
             // Generate structured extraction

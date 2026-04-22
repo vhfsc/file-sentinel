@@ -20,7 +20,7 @@ public static class ServiceRegistration
     public static IServiceCollection AddFileSentinelInfrastructure(
         this IServiceCollection services, IConfiguration configuration)
     {
-        // Options binding with startup validation (ADR-023)
+        // Options binding with startup validation 
         services.AddOptionsWithValidateOnStart<LlmOptions>()
             .Bind(configuration.GetSection(LlmOptions.Section))
             .ValidateDataAnnotations();

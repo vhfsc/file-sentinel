@@ -91,9 +91,9 @@ Then inject `IChatClient` anywhere. Our `ILlmService` wraps this with GPU gate a
 
 ### 2.1 Why Not IGOR's Multi-Agent Pipeline?
 
-IGOR uses a multi-agent pipeline with Blackboard pattern (ADR-014): Orchestrator → Specialists → Historian → Response Agent. This is designed for complex, multi-turn conversation tasks.
+IGOR uses a multi-agent pipeline with Blackboard pattern : Orchestrator → Specialists → Historian → Response Agent. This is designed for complex, multi-turn conversation tasks.
 
-File Sentinel has a **simpler, linear processing pipeline**: Detect → Extract → Classify → Extract Structured → Store. The Wolverine Saga pattern (ADR-006) is a better fit because:
+File Sentinel has a **simpler, linear processing pipeline**: Detect → Extract → Classify → Extract Structured → Store. The Wolverine Saga pattern  is a better fit because:
 - Each file follows a predictable sequence of steps
 - We need compensation (undo) on failure
 - State machine maps naturally to file processing status
