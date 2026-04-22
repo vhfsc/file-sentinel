@@ -8,6 +8,9 @@ using FileSentinel.Infrastructure.Data;
 using FileSentinel.Infrastructure.Processing;
 using Microsoft.EntityFrameworkCore;
 using Wolverine;
+using Wolverine.EntityFrameworkCore;
+using Wolverine.Runtime;
+using Wolverine.Sqlite;
 
 namespace FileSentinel.Console;
 
@@ -39,13 +42,23 @@ public class Program
         try
         {
             var builder = Host.CreateApplicationBuilder(args);
-            builder.UseWolverine(opts =>
-            {
-                opts.ApplicationAssembly = typeof(Application.Features.FileProcessing.Commands.ProcessFileCommand).Assembly;
-                opts.Discovery.IncludeAssembly(typeof(FileSentinel.Infrastructure.Processing.FileProcessingSaga).Assembly);
-            });
             var appSettingsPath = AppSettingsFile.GetPath();
             builder.Configuration.AddJsonFile(appSettingsPath, optional: true, reloadOnChange: true);
+
+            var storagePath = AppPathResolver.ResolveFromAppBase(
+                builder.Configuration["Storage:DatabasePath"] ?? "./data/filesentinel.db");
+            var sqliteConnectionString = $"Data Source={storagePath}";
+
+            builder.Services.AddWolverine(ExtensionDiscovery.ManualOnly, opts =>
+            {
+                opts.ApplicationAssembly = typeof(Application.Features.FileProcessing.Commands.ProcessFileCommand).Assembly;
+                opts.Discovery.IncludeAssembly(typeof(FileSentinel.Infrastructure.Processing.FileProcessingPipeline).Assembly);
+                opts.PersistMessagesWithSqlite(sqliteConnectionString);
+                opts.UseEntityFrameworkCoreTransactions();
+                opts.UseEntityFrameworkCoreWolverineManagedMigrations();
+                opts.Policies.UseDurableLocalQueues();
+                opts.Policies.UseDurableOutboxOnAllSendingEndpoints();
+            });
 
             builder.Services.UseSerilog(Log.Logger);
             builder.Services.AddSingleton(new WatcherRuntimeState(isServiceMode));
@@ -68,6 +81,8 @@ public class Program
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 await db.Database.MigrateAsync();
             }
+
+            await host.RebuildAllEnvelopeStorageAsync();
 
             if (isServiceMode)
             {
@@ -124,5 +139,6 @@ internal static class SerilogExtensions
         return services;
     }
 }
+
 
 

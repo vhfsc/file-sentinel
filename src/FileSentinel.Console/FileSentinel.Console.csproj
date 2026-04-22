@@ -18,6 +18,8 @@
     <PackageReference Include="Terminal.Gui" Version="1.19.0" />
     <PackageReference Include="WolverineFx" Version="5.32.0" />
     <PackageReference Include="WolverineFx.EntityFrameworkCore" Version="5.32.0" />
+    <PackageReference Include="WolverineFx.Http" Version="5.32.0" />
+    <PackageReference Include="WolverineFx.Sqlite" Version="5.32.0" />
   </ItemGroup>
 
   <PropertyGroup>

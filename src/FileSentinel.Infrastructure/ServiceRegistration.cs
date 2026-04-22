@@ -12,6 +12,7 @@ using FileSentinel.Infrastructure.Rag;
 using FileSentinel.Infrastructure.Skills;
 using FileSentinel.Infrastructure.VectorStore;
 using FileSentinel.Infrastructure.Webhooks;
+using Wolverine.EntityFrameworkCore;
 
 namespace FileSentinel.Infrastructure;
 
@@ -48,7 +49,7 @@ public static class ServiceRegistration
         var dbDir = Path.GetDirectoryName(storagePath);
         if (!string.IsNullOrEmpty(dbDir)) Directory.CreateDirectory(dbDir);
 
-        services.AddDbContext<ApplicationDbContext>(opts =>
+        services.AddDbContextWithWolverineIntegration<ApplicationDbContext>(opts =>
             opts.UseSqlite($"Data Source={storagePath}"));
 
         // Repository
@@ -72,7 +73,8 @@ public static class ServiceRegistration
         services.AddSingleton<IContentExtractor, ImageContentExtractor>();
         services.AddScoped<SmartChunkingService>();
         services.AddSingleton<PipelineMetrics>();
-        services.AddScoped<FileProcessingSaga>();
+        services.AddSingleton<FileProcessingNotifications>();
+        services.AddScoped<FileProcessingPipeline>();
 
         // Skills
         services.AddSingleton<ISkillRegistry, FileSkillRegistry>();

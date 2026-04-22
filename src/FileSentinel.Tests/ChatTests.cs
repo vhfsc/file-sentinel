@@ -1247,7 +1247,7 @@ public class StripTimestampPrefixesTests
     [InlineData("", "")]
     public void StripTimestampPrefixes_RemovesRepeatedTimestamps(string input, string expected)
     {
-        var result = FileProcessingSaga.StripTimestampPrefixes(input);
+        var result = FileProcessingPipeline.StripTimestampPrefixes(input);
         result.Should().Be(expected);
     }
 }

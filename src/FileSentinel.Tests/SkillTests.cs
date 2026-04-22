@@ -736,7 +736,7 @@ public class EmbeddingOptimizationTests
                 .Returns(ci => ci.Arg<ProcessedFile>());
 
             var watcherOptions = Options.Create(new WatcherOptions { SourceFolder = Path.GetTempPath() });
-            var pipeline = new FileProcessingSaga(
+            var pipeline = new FileProcessingPipeline(
                 detector, new[] { textExtractor }, llm, embedding, vectorStore,
                 skillRegistry, repository,
                 new SmartChunkingService(llm, NullLogger<SmartChunkingService>.Instance),
@@ -745,7 +745,7 @@ public class EmbeddingOptimizationTests
                 new WatcherRuntimeState(),
                 Options.Create(new ProcessingOptions()),
                 new PipelineMetrics(),
-                NullLogger<FileProcessingSaga>.Instance);
+                NullLogger<FileProcessingPipeline>.Instance);
 
             await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 

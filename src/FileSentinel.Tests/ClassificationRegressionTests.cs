@@ -49,7 +49,7 @@ public class ClassificationNormalizationTests
     [InlineData("Correspondence", "Correspondence")]
     public void NormalizeDocumentType_ExactMatch_ReturnsExactType(string rawType, string expected)
     {
-        var result = FileProcessingSaga.NormalizeDocumentType(rawType, StandardPreferredTypes);
+        var result = FileProcessingPipeline.NormalizeDocumentType(rawType, StandardPreferredTypes);
         result.Should().Be(expected);
     }
 
@@ -64,7 +64,7 @@ public class ClassificationNormalizationTests
     [InlineData("receipt", "Receipt")]
     public void NormalizeDocumentType_CaseInsensitive_ReturnsCanonicalType(string rawType, string expected)
     {
-        var result = FileProcessingSaga.NormalizeDocumentType(rawType, StandardPreferredTypes);
+        var result = FileProcessingPipeline.NormalizeDocumentType(rawType, StandardPreferredTypes);
         result.Should().Be(expected);
     }
 
@@ -87,7 +87,7 @@ public class ClassificationNormalizationTests
     [InlineData("user manual", "Manual")]
     public void NormalizeDocumentType_LlmVariant_NormalizesToPreferredType(string rawType, string expected)
     {
-        var result = FileProcessingSaga.NormalizeDocumentType(rawType, StandardPreferredTypes);
+        var result = FileProcessingPipeline.NormalizeDocumentType(rawType, StandardPreferredTypes);
         result.Should().Be(expected, because: $"'{rawType}' should normalize to '{expected}'");
     }
 
@@ -99,7 +99,7 @@ public class ClassificationNormalizationTests
     [InlineData("UNKNOWN")]
     public void NormalizeDocumentType_Unknown_ReturnsUnknown(string rawType)
     {
-        var result = FileProcessingSaga.NormalizeDocumentType(rawType, StandardPreferredTypes);
+        var result = FileProcessingPipeline.NormalizeDocumentType(rawType, StandardPreferredTypes);
         result.Should().Be(WellKnownDocumentTypes.Unknown);
     }
 
@@ -109,7 +109,7 @@ public class ClassificationNormalizationTests
     [InlineData(null)]
     public void NormalizeDocumentType_EmptyOrNull_ReturnsUnknown(string? rawType)
     {
-        var result = FileProcessingSaga.NormalizeDocumentType(rawType!, StandardPreferredTypes);
+        var result = FileProcessingPipeline.NormalizeDocumentType(rawType!, StandardPreferredTypes);
         result.Should().Be(WellKnownDocumentTypes.Unknown);
     }
 
@@ -122,7 +122,7 @@ public class ClassificationNormalizationTests
     [InlineData("SPECIFICATION", "Specification")]
     public void NormalizeDocumentType_NovelType_ReturnsPascalCase(string rawType, string expected)
     {
-        var result = FileProcessingSaga.NormalizeDocumentType(rawType, StandardPreferredTypes);
+        var result = FileProcessingPipeline.NormalizeDocumentType(rawType, StandardPreferredTypes);
         result.Should().Be(expected);
     }
 
@@ -132,7 +132,7 @@ public class ClassificationNormalizationTests
     public void GetRawClassificationType_PrefersType_WhenNotUnknown()
     {
         var result = new ClassificationResult { Type = "Bill", DocumentType = "Invoice" };
-        var raw = FileProcessingSaga.GetRawClassificationType(result);
+        var raw = FileProcessingPipeline.GetRawClassificationType(result);
         raw.Should().Be("Bill");
     }
 
@@ -140,7 +140,7 @@ public class ClassificationNormalizationTests
     public void GetRawClassificationType_FallsBackToDocumentType_WhenTypeIsUnknown()
     {
         var result = new ClassificationResult { Type = WellKnownDocumentTypes.Unknown, DocumentType = "Bill" };
-        var raw = FileProcessingSaga.GetRawClassificationType(result);
+        var raw = FileProcessingPipeline.GetRawClassificationType(result);
         raw.Should().Be("Bill");
     }
 
@@ -148,7 +148,7 @@ public class ClassificationNormalizationTests
     public void GetRawClassificationType_FallsBackToDocumentType_WhenTypeIsEmpty()
     {
         var result = new ClassificationResult { Type = "", DocumentType = "Invoice" };
-        var raw = FileProcessingSaga.GetRawClassificationType(result);
+        var raw = FileProcessingPipeline.GetRawClassificationType(result);
         raw.Should().Be("Invoice");
     }
 
@@ -156,7 +156,7 @@ public class ClassificationNormalizationTests
     public void GetRawClassificationType_ReturnsUnknown_WhenBothEmpty()
     {
         var result = new ClassificationResult { Type = WellKnownDocumentTypes.Unknown, DocumentType = null };
-        var raw = FileProcessingSaga.GetRawClassificationType(result);
+        var raw = FileProcessingPipeline.GetRawClassificationType(result);
         raw.Should().Be(WellKnownDocumentTypes.Unknown);
     }
 }
@@ -175,7 +175,7 @@ public class ClassificationCategoriesTests
         _skillRegistry = Substitute.For<ISkillRegistry>();
     }
 
-    private FileProcessingSaga CreatePipeline()
+    private FileProcessingPipeline CreatePipeline()
     {
         var extractors = new List<IContentExtractor>();
         var detector = Substitute.For<IFileTypeDetector>();
@@ -189,7 +189,7 @@ public class ClassificationCategoriesTests
             SourceFolder = Path.GetTempPath()
         });
 
-        return new FileProcessingSaga(
+        return new FileProcessingPipeline(
             detector, extractors, llm, embedding, vectorStore,
             _skillRegistry, repository,
             new SmartChunkingService(llm, NullLogger<SmartChunkingService>.Instance),
@@ -198,7 +198,7 @@ public class ClassificationCategoriesTests
             new WatcherRuntimeState(),
             Options.Create(new ProcessingOptions()),
             new PipelineMetrics(),
-            NullLogger<FileProcessingSaga>.Instance);
+            NullLogger<FileProcessingPipeline>.Instance);
     }
 
     [Fact]
@@ -331,7 +331,7 @@ public class ClassificationPipelineRegressionTests
         _repository = Substitute.For<IProcessedFileRepository>();
     }
 
-    private FileProcessingSaga CreatePipeline(IContentExtractor extractor)
+    private FileProcessingPipeline CreatePipeline(IContentExtractor extractor)
     {
         var watcherOptions = Options.Create(new WatcherOptions
         {
@@ -341,7 +341,7 @@ public class ClassificationPipelineRegressionTests
             KeepFilesInPlace = true
         });
 
-        return new FileProcessingSaga(
+        return new FileProcessingPipeline(
             _detector, [extractor], _llm, _embedding, _vectorStore,
             _skillRegistry, _repository,
             new SmartChunkingService(_llm, NullLogger<SmartChunkingService>.Instance),
@@ -350,7 +350,7 @@ public class ClassificationPipelineRegressionTests
             new WatcherRuntimeState(),
             Options.Create(new ProcessingOptions()),
             new PipelineMetrics(),
-            NullLogger<FileProcessingSaga>.Instance);
+            NullLogger<FileProcessingPipeline>.Instance);
     }
 
     private void SetupCommonMocks(IContentExtractor textExtractor, string tempFile, string content)

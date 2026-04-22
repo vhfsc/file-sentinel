@@ -17,6 +17,7 @@
     <PackageReference Include="NSubstitute" Version="5.3.0" />
     <PackageReference Include="WolverineFx" Version="5.32.0" />
     <PackageReference Include="WolverineFx.EntityFrameworkCore" Version="5.32.0" />
+    <PackageReference Include="WolverineFx.Sqlite" Version="5.32.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>

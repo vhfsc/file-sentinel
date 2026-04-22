@@ -1,16 +1,16 @@
 # Wolverine Saga Migration Plan
 
 ## Goal
-Migrate the current \ProcessFileCommand\ linear processing pipeline into a distributed Wolverine Saga. This allows durable state, fault tolerance, retries, and compensations.
+This migration is now implemented. The watcher publishes `FileDetectedEvent`, Wolverine persists `FileProcessingSaga`, and step handlers reuse `FileProcessingPipeline` for the actual document-processing work.
 
-## Current State vs Future State
-**Current State:** A single command (\ProcessFileCommand\) fires, calling a synchronous pipeline (\FileProcessingPipeline\) all at once.
-**Future State:** A saga state machine (\FileProcessingSaga\) handles events, distributing tasks like Detection, Extraction, Classification, and Storage as separate granular commands.
+## Current State vs Historical Target
+**Current State:** `FileProcessingSaga : Wolverine.Saga` persists durable orchestration state in SQLite, while `FileProcessingPipeline` exposes stepwise operations for Detection, Extraction, Classification, Structured Extraction, and Storage.
+**Historical Target:** Earlier drafts described a generic `Saga<FileProcessingState>` model and a fully synchronous watcher path. Those notes are now historical and should not be treated as the implementation contract.
 
-## Key Components to Build
-1. **Saga State**: Move \FileProcessingState.cs\ to track ID, FilePath, Status, and progress data.
-2. **Events & Commands**: Formalize granular commands (e.g., \DetectFileTypeCommand\, \ClassifyDocumentCommand\) and output events (e.g., \FileTypeIdentifiedEvent\, \ExtractionCompletedEvent\).
-3. **Granular Handlers**: Break down the single \FileProcessingPipeline\ handler into dedicated smaller CQRS handlers (one for Extraction, one for Classification, one for Metadata).
-4. **Saga Class implementation**: Implement \Saga<FileProcessingState>\ to catch the \FileDetectedEvent\, emit the next command, and transition the processing status until completion or failure.
-5. **Data Persistence**: Tie Wolverine's state persistence into the SQLite Database (using \Wolverine.EntityFrameworkCore\).
-6. **Adapt the Tests**: Rearchitect \PipelineTests\, \ClassificationRegressionTests\, and \SkillTests\ to wait for saga completion (e.g., \ITrackedSession\) rather than awaiting a singular async pipeline step.
+## Implemented Components
+1. **Persisted Saga State**: `FileProcessingSaga` now stores durable orchestration state in `SagaStates`.
+2. **Granular Commands/Events**: Detection, Extraction, Classification, Structured Extraction, Storage, and failure flow now use explicit commands/events.
+3. **Granular Handlers**: Step handlers bridge persisted saga state to `FileProcessingPipeline` step methods.
+4. **Watcher Integration**: `FileWatcherService` publishes `FileDetectedEvent` instead of invoking the full pipeline inline.
+5. **SQLite Durability**: Wolverine now uses `WolverineFx.Sqlite` for durable message storage alongside the EF Core SQLite application database.
+6. **Tests**: Focused saga-state tests now validate the persisted step flow and duplicate-failure path.

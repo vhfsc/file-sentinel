@@ -86,7 +86,11 @@ public record PipelineMetricsSnapshot(
     Dictionary<string, int> TypeDistribution,
     List<PipelineRunMetric> RecentRuns);
 
-public class FileProcessingSaga : Wolverine.Saga
+/// <summary>
+/// Core file-processing engine reused by the persisted Wolverine saga step handlers.
+/// It still supports direct invocation for narrow tests and compatibility entry points.
+/// </summary>
+public class FileProcessingPipeline
 {
     private const string DocumentClassifierSkillName = "document-classifier";
 
@@ -103,9 +107,10 @@ public class FileProcessingSaga : Wolverine.Saga
     private readonly WatcherRuntimeState _watcherRuntimeState;
     private readonly ProcessingOptions _processingOptions;
     private readonly PipelineMetrics _metrics;
-    private readonly ILogger<FileProcessingSaga> _logger;
+    private readonly ILogger<FileProcessingPipeline> _logger;
+    private readonly FileProcessingNotifications? _notifications;
 
-    public FileProcessingSaga(
+    public FileProcessingPipeline(
         IFileTypeDetector detector,
         IEnumerable<IContentExtractor> extractors,
         ILlmService llm,
@@ -119,7 +124,8 @@ public class FileProcessingSaga : Wolverine.Saga
         WatcherRuntimeState watcherRuntimeState,
         IOptions<ProcessingOptions> processingOptions,
         PipelineMetrics metrics,
-        ILogger<FileProcessingSaga> logger)
+        ILogger<FileProcessingPipeline> logger,
+        FileProcessingNotifications? notifications = null)
     {
         _detector = detector;
         _extractors = extractors;
@@ -135,6 +141,7 @@ public class FileProcessingSaga : Wolverine.Saga
         _processingOptions = processingOptions.Value;
         _metrics = metrics;
         _logger = logger;
+        _notifications = notifications;
     }
 
     public event Action<FileProcessingState>? OnStateChanged;
@@ -385,6 +392,304 @@ public class FileProcessingSaga : Wolverine.Saga
                 _logger.LogInformation("File kept in place after failure (KeepFilesInPlace=true): {File}", Path.GetFileName(filePath));
             return Result.Fail($"Processing failed: {ex.Message}");
         }
+    }
+
+    public async Task<Result<(FileCategory Category, string MimeType, string FileHash)>> DetectFileTypeAsync(
+        FileProcessingState state,
+        bool forceReprocess,
+        CancellationToken ct = default)
+    {
+        state.FileName = string.IsNullOrWhiteSpace(state.FileName)
+            ? Path.GetFileName(state.FilePath)
+            : state.FileName;
+        state.ForceReprocess = forceReprocess;
+        state.StartedAt = state.StartedAt == default ? DateTime.UtcNow : state.StartedAt;
+        state.DetectedAt = state.DetectedAt == default ? DateTime.UtcNow : state.DetectedAt;
+
+        state.Status = ProcessingStatus.Detecting;
+        NotifyState(state);
+
+        var stepStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var fileHash = await ComputeFileHashAsync(state.FilePath, ct);
+        state.FileHash = fileHash;
+
+        var existingDuplicate = await _repository.GetByHashAsync(fileHash, ct);
+        if (existingDuplicate is not null && !forceReprocess)
+        {
+            return Result.Fail<(FileCategory Category, string MimeType, string FileHash)>(
+                $"Duplicate file: already processed as '{existingDuplicate.OriginalFileName}' on {existingDuplicate.ProcessedAt:g}");
+        }
+
+        if (forceReprocess && existingDuplicate is not null)
+        {
+            _logger.LogInformation("Force reprocessing {File} — removing old record {Id}",
+                state.FileName, existingDuplicate.Id);
+            await _vectorStore.DeleteAsync(existingDuplicate.Id.ToString(), ct);
+            await _repository.DeleteAsync(existingDuplicate.Id, ct);
+        }
+
+        if (forceReprocess)
+        {
+            var existingByPath = await _repository.GetByPathAsync(state.FilePath, ct);
+            if (existingByPath is not null)
+            {
+                await _vectorStore.DeleteAsync(existingByPath.Id.ToString(), ct);
+                await _repository.DeleteAsync(existingByPath.Id, ct);
+            }
+        }
+
+        var (category, mimeType) = await _detector.DetectAsync(state.FilePath, ct);
+        state.StepTimings["Detect"] = stepStopwatch.Elapsed;
+        state.FileCategory = category;
+        state.MimeType = mimeType;
+        state.Status = ProcessingStatus.TypeIdentified;
+        NotifyState(state);
+
+        _logger.LogInformation("Detected {File} as {Category} ({Mime})",
+            state.FileName, category, mimeType);
+
+        if (category == FileCategory.Unknown)
+            return Result.Fail<(FileCategory Category, string MimeType, string FileHash)>($"Unsupported file type: {mimeType}");
+
+        return Result.Ok((category, mimeType, fileHash));
+    }
+
+    public async Task<Result<string>> ExtractContentAsync(FileProcessingState state, CancellationToken ct = default)
+    {
+        state.Status = ProcessingStatus.Extracting;
+        NotifyState(state);
+
+        var stepStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var extractor = _extractors.FirstOrDefault(e => e.SupportedCategory == state.FileCategory);
+        if (extractor is null)
+            return Result.Fail<string>($"No extractor for category: {state.FileCategory}");
+
+        var extractResult = await extractor.ExtractAsync(state.FilePath, ct);
+        if (extractResult.IsFailed)
+            return extractResult;
+
+        state.ExtractedText = extractResult.Value;
+        state.StepTimings["Extract"] = stepStopwatch.Elapsed;
+        state.Status = ProcessingStatus.ContentExtracted;
+        NotifyState(state);
+
+        _logger.LogInformation("Extracted {Len} chars from {File}",
+            state.ExtractedText.Length, state.FileName);
+
+        return extractResult;
+    }
+
+    public async Task<ClassificationResult> ClassifyDocumentAsync(FileProcessingState state, CancellationToken ct = default)
+    {
+        state.Status = ProcessingStatus.Classifying;
+        NotifyState(state);
+
+        var stepStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var classifyResult = await ClassifyAsync(state.ExtractedText, state.FilePath, ct);
+        state.StepTimings["Classify"] = stepStopwatch.Elapsed;
+
+        if (classifyResult.IsSuccess)
+        {
+            state.DocumentType = classifyResult.Value.Type;
+            state.ClassificationConfidence = classifyResult.Value.Confidence;
+            state.SkillName = _skillRegistry.GetSkillNameForDocumentType(classifyResult.Value.Type) ?? "";
+        }
+        else
+        {
+            state.DocumentType = WellKnownDocumentTypes.Unknown;
+            state.ClassificationConfidence = 0;
+            state.SkillName = "";
+        }
+
+        state.Status = ProcessingStatus.Classified;
+        NotifyState(state);
+
+        _logger.LogInformation("Classified {File} as {Type} (confidence: {Conf:P0})",
+            state.FileName, state.DocumentType, state.ClassificationConfidence);
+
+        if (state.ClassificationConfidence < 0.5)
+            _logger.LogWarning("Low-confidence classification for {File}: {Type} ({Conf:P0}) — flagged for human review",
+                state.FileName, state.DocumentType, state.ClassificationConfidence);
+
+        return new ClassificationResult
+        {
+            Type = state.DocumentType,
+            DocumentType = state.DocumentType,
+            Confidence = state.ClassificationConfidence,
+            Reasoning = classifyResult.IsSuccess ? classifyResult.Value.Reasoning : "Classification defaulted to Unknown"
+        };
+    }
+
+    public async Task<StructuredResult> ExtractStructuredDataAsync(FileProcessingState state, CancellationToken ct = default)
+    {
+        state.Status = ProcessingStatus.ExtractingStructured;
+        NotifyState(state);
+
+        var stepStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var isFaqDocument = IsFaqCandidate(state.DocumentType, state.ExtractedText, state.FilePath);
+
+        Result<StructuredResult> structuredResult;
+        if (isFaqDocument)
+        {
+            _logger.LogInformation("FAQ document detected — using page-level Q&A extraction for {File}", state.FileName);
+            structuredResult = await ExtractFaqStructuredAsync(state, ct);
+        }
+        else
+        {
+            structuredResult = await ExtractStructuredAsync(state, ct);
+        }
+
+        state.StepTimings["Structured"] = stepStopwatch.Elapsed;
+        if (structuredResult.IsSuccess)
+        {
+            var sr = structuredResult.Value;
+
+            if (sr.Json.ValueKind == JsonValueKind.Undefined && sr.ExtensionData is { Count: > 0 })
+            {
+                _logger.LogInformation("Rebuilding JSON from {Count} flat fields (LLM skipped nested wrapper)",
+                    sr.ExtensionData.Count);
+                sr.Json = JsonSerializer.SerializeToElement(sr.ExtensionData);
+            }
+
+            state.StructuredDataJson = sr.Json.ValueKind != JsonValueKind.Undefined
+                ? JsonSerializer.Serialize(sr.Json)
+                : "{}";
+            state.Summary = sr.Summary;
+            state.Tags = sr.Tags;
+            state.ConfidenceDataJson = "{}";
+
+            if (sr.Json.ValueKind == JsonValueKind.Object && sr.Json.TryGetProperty("_confidence", out var confProp))
+            {
+                state.ConfidenceDataJson = JsonSerializer.Serialize(confProp);
+
+                var jsonDict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(state.StructuredDataJson);
+                if (jsonDict is not null)
+                {
+                    jsonDict.Remove("_confidence");
+                    state.StructuredDataJson = JsonSerializer.Serialize(jsonDict);
+                }
+            }
+        }
+        else
+        {
+            _logger.LogWarning("Structured extraction failed for {File}: {Error}. Generating fallback summary.",
+                state.FileName, structuredResult.Errors.First().Message);
+
+            state.Summary = await GenerateFallbackSummaryAsync(state.ExtractedText, state.DocumentType, state.FilePath, ct);
+            state.StructuredDataJson = "{}";
+            state.ConfidenceDataJson = "{}";
+            state.Tags = [];
+        }
+
+        if (state.Tags.Count == 0)
+        {
+            state.Tags = GenerateDefaultTags(state.DocumentType, state.FilePath, state.FileCategory);
+            _logger.LogInformation("Generated default tags for {File}: [{Tags}]",
+                state.FileName, string.Join(", ", state.Tags));
+        }
+
+        state.Status = ProcessingStatus.StructuredExtracted;
+        NotifyState(state);
+
+        var structuredJson = JsonSerializer.Deserialize<JsonElement>(state.StructuredDataJson);
+        return new StructuredResult
+        {
+            Summary = state.Summary,
+            Tags = [.. state.Tags],
+            Json = structuredJson
+        };
+    }
+
+    public async Task<Result<ProcessedFile>> StoreProcessedFileAsync(FileProcessingState state, CancellationToken ct = default)
+    {
+        try
+        {
+            state.Status = ProcessingStatus.Storing;
+            NotifyState(state);
+
+            var stepStopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var processedFile = await StoreAsync(state, state.FilePath, state.FileHash, ct);
+            state.StepTimings["Store"] = stepStopwatch.Elapsed;
+
+            stepStopwatch.Restart();
+            await EmbedForRagAsync(processedFile, ct);
+            state.StepTimings["Embed"] = stepStopwatch.Elapsed;
+
+            await LinkRelatedDocumentsAsync(processedFile, ct);
+
+            if (!GetWatcherOptions().KeepFilesInPlace)
+            {
+                var organizationRule = await GetOrganizationRuleAsync(state, ct);
+                var destPath = MoveFileToOrganizedFolder(state.FilePath, state.DocumentType, state.Tags, organizationRule);
+                if (destPath is not null)
+                {
+                    processedFile.StoredFilePath = destPath;
+                    var updateResult = await _repository.UpdateAsync(processedFile, ct);
+                    if (updateResult.IsFailed)
+                        return Result.Fail<ProcessedFile>(updateResult.Errors);
+                }
+            }
+            else
+            {
+                processedFile.StoredFilePath = state.FilePath;
+                var updateResult = await _repository.UpdateAsync(processedFile, ct);
+                if (updateResult.IsFailed)
+                    return Result.Fail<ProcessedFile>(updateResult.Errors);
+
+                _logger.LogInformation("File kept in place (KeepFilesInPlace=true): {File}", state.FileName);
+            }
+
+            state.ProcessedFileId = processedFile.Id;
+            state.CompletedAt = DateTime.UtcNow;
+            state.Status = ProcessingStatus.Completed;
+            NotifyState(state);
+            RecordSuccess(state);
+            _notifications?.NotifyFileProcessed(state.FilePath, true, null);
+
+            _logger.LogInformation("Completed processing {File} → {Type}, tags: [{Tags}], duration: {Duration:F1}s",
+                state.FileName, state.DocumentType, string.Join(", ", state.Tags),
+                (state.CompletedAt.Value - state.StartedAt).TotalSeconds);
+
+            return Result.Ok(processedFile);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to store {File}", state.FilePath);
+            return Result.Fail<ProcessedFile>($"Storage failed: {ex.Message}");
+        }
+    }
+
+    public void MarkFailed(FileProcessingState state, string step, string error)
+    {
+        state.Status = ProcessingStatus.Failed;
+        state.ErrorMessage = error;
+        state.FailedStep = step;
+        state.CompletedAt = DateTime.UtcNow;
+        NotifyState(state);
+        RecordFailure(state);
+        _notifications?.NotifyFileProcessed(state.FilePath, false, error);
+    }
+
+    private void RecordSuccess(FileProcessingState state)
+    {
+        _metrics.Record(new PipelineRunMetric(
+            string.IsNullOrWhiteSpace(state.FileName) ? Path.GetFileName(state.FilePath) : state.FileName,
+            state.DocumentType,
+            true,
+            (state.CompletedAt ?? DateTime.UtcNow) - state.StartedAt,
+            new Dictionary<string, TimeSpan>(state.StepTimings),
+            DateTime.UtcNow));
+    }
+
+    private void RecordFailure(FileProcessingState state)
+    {
+        _metrics.Record(new PipelineRunMetric(
+            string.IsNullOrWhiteSpace(state.FileName) ? Path.GetFileName(state.FilePath) : state.FileName,
+            state.DocumentType,
+            false,
+            (state.CompletedAt ?? DateTime.UtcNow) - state.StartedAt,
+            new Dictionary<string, TimeSpan>(state.StepTimings),
+            DateTime.UtcNow));
     }
 
     private async Task<Result<ClassificationResult>> ClassifyAsync(string text, string filePath, CancellationToken ct)
@@ -1372,9 +1677,9 @@ public class FileProcessingSaga : Wolverine.Saga
     /// Public entry point for moving a file to the _failed folder.
     /// Called by FileWatcherService when pipeline returns Result.Fail (non-exception failures).
     /// </summary>
-    public void MoveToFailed(string sourcePath) => MoveFileToFailedFolder(sourcePath);
+    public void MoveToFailed(string sourcePath, string? error = null) => MoveFileToFailedFolder(sourcePath, error);
 
-    private void MoveFileToFailedFolder(string sourcePath)
+    private void MoveFileToFailedFolder(string sourcePath, string? error = null)
     {
         if (!File.Exists(sourcePath)) return;
 
@@ -1399,6 +1704,12 @@ public class FileProcessingSaga : Wolverine.Saga
                 destPath = Path.Combine(failedBase, $"{timestamp}_{Guid.NewGuid().ToString()[..8]}_{cleanName}");
 
             File.Move(sourcePath, destPath);
+
+            if (!string.IsNullOrWhiteSpace(error))
+            {
+                File.WriteAllText(destPath + ".error.txt",
+                    $"Processing failed at: {DateTime.UtcNow:O}{Environment.NewLine}Reason: {error}");
+            }
         }
         catch (Exception ex)
         {
@@ -1571,6 +1882,9 @@ public class FileProcessingSaga : Wolverine.Saga
     private void NotifyState(FileProcessingState state)
     {
         try { OnStateChanged?.Invoke(state); }
+        catch { /* ignore handler errors */ }
+
+        try { _notifications?.NotifyProcessingStateChanged(state); }
         catch { /* ignore handler errors */ }
     }
 }
