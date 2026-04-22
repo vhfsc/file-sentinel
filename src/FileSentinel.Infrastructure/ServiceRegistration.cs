@@ -72,7 +72,7 @@ public static class ServiceRegistration
         services.AddSingleton<IContentExtractor, ImageContentExtractor>();
         services.AddScoped<SmartChunkingService>();
         services.AddSingleton<PipelineMetrics>();
-        services.AddScoped<FileProcessingPipeline>();
+        services.AddScoped<FileProcessingSaga>();
 
         // Skills
         services.AddSingleton<ISkillRegistry, FileSkillRegistry>();

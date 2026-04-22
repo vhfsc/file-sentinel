@@ -1,10 +1,14 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Wolverine;
+using FileSentinel.Domain;
+using FluentResults;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using FileSentinel.Application.Configuration;
 using FileSentinel.Application.Interfaces;
 using FileSentinel.Application.Processing;
+using FileSentinel.Application.Features.FileProcessing.Commands;
 using FileSentinel.Infrastructure;
 using FileSentinel.Infrastructure.Skills;
 using FileSentinel.Infrastructure.Webhooks;
@@ -214,15 +218,10 @@ public class FileWatcherService : BackgroundService
             forceReprocess = _forceReprocess.Remove(filePath);
 
         using var scope = _scopeFactory.CreateScope();
-        var pipeline = scope.ServiceProvider.GetRequiredService<FileProcessingPipeline>();
+        var bus = scope.ServiceProvider.GetRequiredService<Wolverine.IMessageBus>();
+        var pipeline = scope.ServiceProvider.GetRequiredService<FileProcessingSaga>();
 
-        pipeline.OnStateChanged += state =>
-        {
-            try { OnProcessingStateChanged?.Invoke(state); }
-            catch { /* ignore */ }
-        };
-
-        var result = await pipeline.ProcessFileAsync(filePath, forceReprocess, ct);
+        var result = await bus.InvokeAsync<Result<ProcessedFile>>(new ProcessFileCommand(filePath, forceReprocess), ct);
 
         if (result.IsSuccess)
         {

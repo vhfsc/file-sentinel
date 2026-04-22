@@ -86,7 +86,7 @@ public record PipelineMetricsSnapshot(
     Dictionary<string, int> TypeDistribution,
     List<PipelineRunMetric> RecentRuns);
 
-public class FileProcessingPipeline
+public class FileProcessingSaga : Wolverine.Saga
 {
     private const string DocumentClassifierSkillName = "document-classifier";
 
@@ -103,9 +103,9 @@ public class FileProcessingPipeline
     private readonly WatcherRuntimeState _watcherRuntimeState;
     private readonly ProcessingOptions _processingOptions;
     private readonly PipelineMetrics _metrics;
-    private readonly ILogger<FileProcessingPipeline> _logger;
+    private readonly ILogger<FileProcessingSaga> _logger;
 
-    public FileProcessingPipeline(
+    public FileProcessingSaga(
         IFileTypeDetector detector,
         IEnumerable<IContentExtractor> extractors,
         ILlmService llm,
@@ -119,7 +119,7 @@ public class FileProcessingPipeline
         WatcherRuntimeState watcherRuntimeState,
         IOptions<ProcessingOptions> processingOptions,
         PipelineMetrics metrics,
-        ILogger<FileProcessingPipeline> logger)
+        ILogger<FileProcessingSaga> logger)
     {
         _detector = detector;
         _extractors = extractors;

@@ -42,7 +42,7 @@ public class Program
             builder.UseWolverine(opts =>
             {
                 opts.ApplicationAssembly = typeof(Application.Features.FileProcessing.Commands.ProcessFileCommand).Assembly;
-                opts.Discovery.IncludeAssembly(typeof(FileSentinel.Infrastructure.Processing.FileProcessingPipeline).Assembly);
+                opts.Discovery.IncludeAssembly(typeof(FileSentinel.Infrastructure.Processing.FileProcessingSaga).Assembly);
             });
             var appSettingsPath = AppSettingsFile.GetPath();
             builder.Configuration.AddJsonFile(appSettingsPath, optional: true, reloadOnChange: true);

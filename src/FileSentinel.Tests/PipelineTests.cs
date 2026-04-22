@@ -222,7 +222,7 @@ public class PipelineProcessingTests
         _repository = Substitute.For<IProcessedFileRepository>();
     }
 
-    private FileProcessingPipeline CreatePipeline(IContentExtractor? extractor = null)
+    private FileProcessingSaga CreatePipeline(IContentExtractor? extractor = null)
     {
         var extractors = new List<IContentExtractor>();
         if (extractor is not null) extractors.Add(extractor);
@@ -234,7 +234,7 @@ public class PipelineProcessingTests
             FailedFolder = "_failed"
         });
 
-        return new FileProcessingPipeline(
+        return new FileProcessingSaga(
             _detector,
             extractors,
             _llm,
@@ -248,7 +248,7 @@ public class PipelineProcessingTests
             new WatcherRuntimeState(),
             Options.Create(new ProcessingOptions()),
             new PipelineMetrics(),
-            NullLogger<FileProcessingPipeline>.Instance);
+            NullLogger<FileProcessingSaga>.Instance);
     }
 
     [Fact]
@@ -727,12 +727,12 @@ public class DuplicateDetectionTests
                 FailedFolder = "_failed"
             });
 
-            var pipeline = new FileProcessingPipeline(
+            var pipeline = new FileProcessingSaga(
                 detector, [], llm, embedding, vectorStore, skillRegistry,
                 repository, new SmartChunkingService(llm, NullLogger<SmartChunkingService>.Instance),
                 new VisionQAExtractor(llm, NullLogger<VisionQAExtractor>.Instance),
                 watcherOptions, new WatcherRuntimeState(), Options.Create(new ProcessingOptions()),
-                new PipelineMetrics(), NullLogger<FileProcessingPipeline>.Instance);
+                new PipelineMetrics(), NullLogger<FileProcessingSaga>.Instance);
 
             var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
@@ -803,7 +803,7 @@ public class DefaultTagGenerationTests
                 FailedFolder = "_failed"
             });
 
-            var pipeline = new FileProcessingPipeline(
+            var pipeline = new FileProcessingSaga(
                 detector, new[] { textExtractor }, llm, embedding, vectorStore,
                 skillRegistry, repository,
                 new SmartChunkingService(llm, NullLogger<SmartChunkingService>.Instance),
@@ -812,7 +812,7 @@ public class DefaultTagGenerationTests
                 new WatcherRuntimeState(),
                 Options.Create(new ProcessingOptions()),
                 new PipelineMetrics(),
-                NullLogger<FileProcessingPipeline>.Instance);
+                NullLogger<FileProcessingSaga>.Instance);
 
             var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
@@ -834,7 +834,7 @@ public class CleanExtractedTextTests
     public void Should_Strip_Barcode_Sequences()
     {
         var input = "Invoice #123\nAHEEEHAPMCMLMEANPOQRSTUVWXYZABCDE\nTotal: $50.00";
-        var result = FileProcessingPipeline.CleanExtractedText(input);
+        var result = FileProcessingSaga.CleanExtractedText(input);
 
         result.Should().NotContain("AHEEEHAPMCMLMEAN");
         result.Should().Contain("Invoice #123");
@@ -845,7 +845,7 @@ public class CleanExtractedTextTests
     public void Should_Strip_Long_Hex_Strings()
     {
         var input = "Name: John\nA1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4\nAge: 30";
-        var result = FileProcessingPipeline.CleanExtractedText(input);
+        var result = FileProcessingSaga.CleanExtractedText(input);
 
         result.Should().NotContain("A1B2C3D4E5F6");
         result.Should().Contain("Name: John");
@@ -857,7 +857,7 @@ public class CleanExtractedTextTests
     {
         // 0% vowel ratio in a long mixed-case string
         var input = "Header\nBcDfGhJkLmNpQrStVwXyZbCdFgHjKlMnPq\nFooter";
-        var result = FileProcessingPipeline.CleanExtractedText(input);
+        var result = FileProcessingSaga.CleanExtractedText(input);
 
         result.Should().NotContain("BcDfGhJkLm");
         result.Should().Contain("Header");
@@ -869,7 +869,7 @@ public class CleanExtractedTextTests
     {
         // Input has consecutive barcode markers that should be collapsed into one
         var input = "Line1\n [BARCODE_DATA]  [BARCODE_DATA]  [BARCODE_DATA] \nLine2";
-        var result = FileProcessingPipeline.CleanExtractedText(input);
+        var result = FileProcessingSaga.CleanExtractedText(input);
 
         // Collapsed into single marker
         result.Should().Contain("[ENCODED_DATA_REMOVED]");
@@ -881,7 +881,7 @@ public class CleanExtractedTextTests
     public void Should_Preserve_Normal_Text()
     {
         var input = "Fatura de Água\nCliente: Maria Silva\nTotal: €24.70\nData: 2023-07-15";
-        var result = FileProcessingPipeline.CleanExtractedText(input);
+        var result = FileProcessingSaga.CleanExtractedText(input);
 
         result.Should().Contain("Fatura de Água");
         result.Should().Contain("Cliente: Maria Silva");
@@ -893,7 +893,7 @@ public class CleanExtractedTextTests
     {
         // 6 newlines should be collapsed to at most 3
         var input = "Line1\n\n\n\n\n\nLine2";
-        var result = FileProcessingPipeline.CleanExtractedText(input);
+        var result = FileProcessingSaga.CleanExtractedText(input);
 
         // Should not have more than 3 consecutive newlines
         result.Should().NotContain("\n\n\n\n");
@@ -1085,7 +1085,7 @@ public class ChunkTextTests
     [Fact]
     public void ShortText_ReturnsEmptyList()
     {
-        var result = FileProcessingPipeline.ChunkText("Short text", maxChunkChars: 2000);
+        var result = FileProcessingSaga.ChunkText("Short text", maxChunkChars: 2000);
         result.Should().BeEmpty("text shorter than maxChunkChars should not be chunked");
     }
 
@@ -1093,15 +1093,15 @@ public class ChunkTextTests
     public void ExactlyMaxSize_ReturnsEmptyList()
     {
         var text = new string('a', 2000);
-        var result = FileProcessingPipeline.ChunkText(text, maxChunkChars: 2000);
+        var result = FileProcessingSaga.ChunkText(text, maxChunkChars: 2000);
         result.Should().BeEmpty();
     }
 
     [Fact]
     public void NullOrEmpty_ReturnsEmptyList()
     {
-        FileProcessingPipeline.ChunkText("", maxChunkChars: 2000).Should().BeEmpty();
-        FileProcessingPipeline.ChunkText(null!, maxChunkChars: 2000).Should().BeEmpty();
+        FileProcessingSaga.ChunkText("", maxChunkChars: 2000).Should().BeEmpty();
+        FileProcessingSaga.ChunkText(null!, maxChunkChars: 2000).Should().BeEmpty();
     }
 
     [Fact]
@@ -1113,7 +1113,7 @@ public class ChunkTextTests
             .ToList();
         var text = string.Join("\n\n", paragraphs);
 
-        var chunks = FileProcessingPipeline.ChunkText(text, maxChunkChars: 2000, overlapChars: 200);
+        var chunks = FileProcessingSaga.ChunkText(text, maxChunkChars: 2000, overlapChars: 200);
 
         chunks.Should().HaveCountGreaterThan(1);
         // Each chunk should be within size limits (allowing some overflow at natural breaks)
@@ -1129,7 +1129,7 @@ public class ChunkTextTests
         var section3 = "Section 3: " + new string('c', 800);
         var text = $"{section1}\n\n{section2}\n\n{section3}";
 
-        var chunks = FileProcessingPipeline.ChunkText(text, maxChunkChars: 1800, overlapChars: 100);
+        var chunks = FileProcessingSaga.ChunkText(text, maxChunkChars: 1800, overlapChars: 100);
 
         chunks.Should().HaveCountGreaterThanOrEqualTo(2);
         // First chunk should contain section 1
@@ -1146,7 +1146,7 @@ public class ChunkTextTests
             .ToList();
         var text = string.Join("\n\n", qaPairs);
 
-        var chunks = FileProcessingPipeline.ChunkText(text, maxChunkChars: 2000, overlapChars: 200);
+        var chunks = FileProcessingSaga.ChunkText(text, maxChunkChars: 2000, overlapChars: 200);
 
         chunks.Should().HaveCountGreaterThan(3, "30 Q&A pairs should produce multiple chunks");
 
@@ -1162,7 +1162,7 @@ public class ChunkTextTests
     public void CoverageOfAllContent()
     {
         var text = string.Join("\n\n", Enumerable.Range(1, 50).Select(i => $"Item-{i:D3}"));
-        var chunks = FileProcessingPipeline.ChunkText(text, maxChunkChars: 200, overlapChars: 30);
+        var chunks = FileProcessingSaga.ChunkText(text, maxChunkChars: 200, overlapChars: 30);
 
         // Every item should appear in at least one chunk
         var combined = string.Join(" ", chunks);
