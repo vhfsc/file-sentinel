@@ -7,6 +7,7 @@ using FileSentinel.Infrastructure;
 using FileSentinel.Infrastructure.Data;
 using FileSentinel.Infrastructure.Processing;
 using Microsoft.EntityFrameworkCore;
+using Wolverine;
 
 namespace FileSentinel.Console;
 
@@ -38,6 +39,11 @@ public class Program
         try
         {
             var builder = Host.CreateApplicationBuilder(args);
+            builder.UseWolverine(opts =>
+            {
+                opts.ApplicationAssembly = typeof(Application.Features.FileProcessing.Commands.ProcessFileCommand).Assembly;
+                opts.Discovery.IncludeAssembly(typeof(FileSentinel.Infrastructure.Processing.FileProcessingPipeline).Assembly);
+            });
             var appSettingsPath = AppSettingsFile.GetPath();
             builder.Configuration.AddJsonFile(appSettingsPath, optional: true, reloadOnChange: true);
 
@@ -118,3 +124,5 @@ internal static class SerilogExtensions
         return services;
     }
 }
+
+

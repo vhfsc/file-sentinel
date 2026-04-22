@@ -747,7 +747,7 @@ public class EmbeddingOptimizationTests
                 new PipelineMetrics(),
                 NullLogger<FileProcessingPipeline>.Instance);
 
-            await pipeline.ProcessFileAsync(tempFile);
+            await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             // Large doc (10000 chars) → overview + content chunks → multiple embedding calls
             await embedding.Received().GenerateEmbeddingAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
@@ -828,3 +828,5 @@ public class SkillContentTests
         return candidates.Select(Path.GetFullPath).FirstOrDefault(File.Exists);
     }
 }
+
+

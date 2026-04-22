@@ -139,8 +139,8 @@ public class FileProcessingPipeline
 
     public event Action<FileProcessingState>? OnStateChanged;
 
-    public async Task<Result<ProcessedFile>> ProcessFileAsync(string filePath, CancellationToken ct = default)
-        => await ProcessFileAsync(filePath, forceReprocess: false, ct);
+    public async Task<Result<ProcessedFile>> Handle(FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand command, CancellationToken ct)
+        => await ProcessFileAsync(command.FilePath, command.ForceReprocess, ct);
 
     public async Task<Result<ProcessedFile>> ProcessFileAsync(string filePath, bool forceReprocess, CancellationToken ct = default)
     {
@@ -1598,3 +1598,4 @@ public class StructuredResult
     [System.Text.Json.Serialization.JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
 }
+

@@ -6,7 +6,7 @@
 
 ## 1. Overview
 
-Each file entering the watched folder triggers a **Wolverine Saga** that orchestrates multi-step processing with compensation on failure. The saga ensures:
+Currently, the file processing pipeline uses a **CQRS Wrapper** (`ProcessFileCommand`) around the synchronous pipeline. **Note:** A full conversion to a robust **Wolverine Saga** (as designed below) is scheduled for a future refactoring session to enable proper compensation and distributed state. The saga ensures:
 - Each step is durable (survives process restarts)
 - Failed steps trigger compensation (mark as failed, move to failed folder)
 - The file processing status is always trackable
@@ -1215,3 +1215,4 @@ public class FileWatcherService : IFileWatcherService, IDisposable
     public void Dispose() => _watcher?.Dispose();
 }
 ```
+

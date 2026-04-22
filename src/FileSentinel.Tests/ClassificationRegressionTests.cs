@@ -414,7 +414,7 @@ public class ClassificationPipelineRegressionTests
                 })));
 
             var pipeline = CreatePipeline(extractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Bill",
@@ -458,7 +458,7 @@ public class ClassificationPipelineRegressionTests
                 })));
 
             var pipeline = CreatePipeline(extractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Bill",
@@ -504,7 +504,7 @@ public class ClassificationPipelineRegressionTests
                 })));
 
             var pipeline = CreatePipeline(extractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Invoice",
@@ -552,7 +552,7 @@ public class ClassificationPipelineRegressionTests
             _skillRegistry.GetSkillNameForDocumentType("Bill").Returns("bill-processor");
 
             var pipeline = CreatePipeline(extractor);
-            await pipeline.ProcessFileAsync(tempFile);
+            await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             capturedPrompt.Should().NotBeNull();
 
@@ -611,7 +611,7 @@ public class ClassificationPipelineRegressionTests
             _skillRegistry.GetSkillNameForDocumentType("Bill").Returns("bill-processor");
 
             var pipeline = CreatePipeline(extractor);
-            await pipeline.ProcessFileAsync(tempFile);
+            await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             capturedPrompt.Should().NotBeNull();
             capturedPrompt.Should().NotContain("General classifier",
@@ -623,3 +623,5 @@ public class ClassificationPipelineRegressionTests
         }
     }
 }
+
+

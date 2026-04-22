@@ -302,7 +302,7 @@ public class PipelineProcessingTests
             var pipeline = CreatePipeline(textExtractor);
 
             // Act
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             // Assert
             result.IsSuccess.Should().BeTrue();
@@ -353,7 +353,7 @@ public class PipelineProcessingTests
                 .Returns(Task.FromResult(Result.Ok()));
 
             var pipeline = CreatePipeline(textExtractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             // Should default to Unknown, NOT Invoice
             result.IsSuccess.Should().BeTrue();
@@ -419,7 +419,7 @@ public class PipelineProcessingTests
                 .Returns(Task.FromResult(Result.Ok()));
 
             var pipeline = CreatePipeline(textExtractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Bill");
@@ -445,7 +445,7 @@ public class PipelineProcessingTests
                 .Returns(Task.FromResult((FileCategory.Unknown, "application/octet-stream")));
 
             var pipeline = CreatePipeline();
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsFailed.Should().BeTrue();
             result.Errors.First().Message.Should().Contain("Unsupported");
@@ -501,7 +501,7 @@ public class PipelineProcessingTests
             var stateChanges = new List<ProcessingStatus>();
             pipeline.OnStateChanged += state => stateChanges.Add(state.Status);
 
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             stateChanges.Should().Contain(ProcessingStatus.Detecting);
@@ -734,7 +734,7 @@ public class DuplicateDetectionTests
                 watcherOptions, new WatcherRuntimeState(), Options.Create(new ProcessingOptions()),
                 new PipelineMetrics(), NullLogger<FileProcessingPipeline>.Instance);
 
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsFailed.Should().BeTrue();
             result.Errors.First().Message.Should().Contain("Duplicate");
@@ -814,7 +814,7 @@ public class DefaultTagGenerationTests
                 new PipelineMetrics(),
                 NullLogger<FileProcessingPipeline>.Instance);
 
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             // Should have default tags even though structured extraction failed
@@ -1170,3 +1170,7 @@ public class ChunkTextTests
             combined.Should().Contain($"Item-{i:D3}", $"Item {i} should appear in some chunk");
     }
 }
+
+
+
+

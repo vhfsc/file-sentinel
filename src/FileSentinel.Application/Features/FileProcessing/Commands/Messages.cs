@@ -1,6 +1,6 @@
 using FileSentinel.Domain;
 
-namespace FileSentinel.Application.Processing;
+namespace FileSentinel.Application.Features.FileProcessing.Commands;
 
 // ── Events ──
 public record FileDetectedEvent(string FilePath, DateTime DetectedAt);
@@ -21,3 +21,5 @@ public record StoreProcessedFileCommand(Guid SagaId, string FilePath, FileCatego
     string DocumentType, double Confidence, string ExtractedText,
     string StructuredJson, string Summary, List<string> Tags);
 public record MoveToFailedCommand(Guid SagaId, string FilePath, string Error);
+
+
