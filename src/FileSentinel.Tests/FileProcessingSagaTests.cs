@@ -15,6 +15,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
+using Wolverine.Attributes;
 
 namespace FileSentinel.Tests;
 
@@ -73,6 +74,39 @@ public class FileProcessingSagaTests
         storedFiles.Should().HaveCount(1);
     }
 
+    [Fact]
+    public async Task structured_extraction_cancellation_marks_failed_saga()
+    {
+        await using var harness = await SagaHarness.StartAsync(
+            structuredResultFactory: ct => throw new OperationCanceledException("cancelled", innerException: null, ct));
+        var filePath = await harness.CreateFileAsync(
+            "resume-timeout.txt",
+            "John Doe\nSoftware Engineer\nExperience: 5 years building distributed systems");
+
+        var (sagaId, failureEvent) = await harness.FailStructuredExtractionAsync(filePath);
+
+        failureEvent.Step.Should().Be("StructuredExtraction");
+        failureEvent.Error.Should().Contain("timed out or was cancelled");
+
+        var sagaState = await harness.LoadSagaAsync(sagaId);
+        sagaState.Status.Should().Be(ProcessingStatus.Failed);
+        sagaState.FailedStep.Should().Be("StructuredExtraction");
+        sagaState.ErrorMessage.Should().Contain("timed out or was cancelled");
+    }
+
+    [Fact]
+    public void structured_extraction_handler_has_extended_timeout()
+    {
+        var method = typeof(ExtractStructuredDataHandler).GetMethod(nameof(ExtractStructuredDataHandler.Handle));
+
+        var attribute = method?.GetCustomAttributes(typeof(MessageTimeoutAttribute), inherit: false)
+            .OfType<MessageTimeoutAttribute>()
+            .SingleOrDefault();
+
+        attribute.Should().NotBeNull();
+        attribute!.TimeoutInSeconds.Should().Be(900);
+    }
+
     private sealed class SagaHarness : IAsyncDisposable
     {
         private readonly DetectFileTypeHandler _detectHandler;
@@ -103,7 +137,8 @@ public class FileProcessingSagaTests
         public string FailedFolderPath => Path.Combine(RootPath, "_failed");
         public ApplicationDbContext Db { get; }
 
-        public static async Task<SagaHarness> StartAsync()
+        public static async Task<SagaHarness> StartAsync(
+            Func<CancellationToken, Task<Result<StructuredResult>>>? structuredResultFactory = null)
         {
             var rootPath = Path.Combine(Path.GetTempPath(), "filesentinel-saga-tests", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(rootPath);
@@ -150,18 +185,25 @@ public class FileProcessingSagaTests
                     Arg.Any<string>(),
                     Arg.Any<float>(),
                     Arg.Any<CancellationToken>())
-                .Returns(Task.FromResult(Result.Ok(new StructuredResult
+                .Returns(callInfo =>
                 {
-                    Summary = "Resume for John Doe with software engineering experience.",
-                    Tags = ["resume", "engineering"],
-                    Json = JsonSerializer.SerializeToElement(new
+                    var ct = callInfo.ArgAt<CancellationToken>(3);
+                    if (structuredResultFactory is not null)
+                        return structuredResultFactory(ct);
+
+                    return Task.FromResult(Result.Ok(new StructuredResult
                     {
-                        name = "John Doe",
-                        title = "Software Engineer",
-                        experience_years = 5,
-                        skills = new[] { "C#", "Distributed Systems" }
-                    })
-                })));
+                        Summary = "Resume for John Doe with software engineering experience.",
+                        Tags = ["resume", "engineering"],
+                        Json = JsonSerializer.SerializeToElement(new
+                        {
+                            name = "John Doe",
+                            title = "Software Engineer",
+                            experience_years = 5,
+                            skills = new[] { "C#", "Distributed Systems" }
+                        })
+                    }));
+                });
 
             var embedding = Substitute.For<IEmbeddingService>();
             embedding.GenerateEmbeddingAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
@@ -266,7 +308,8 @@ public class FileProcessingSagaTests
 
             persistedSaga = await LoadSagaAsync(saga.Id);
             var structuredCommand = persistedSaga.Handle(classificationEvent, NullLogger<FileProcessingSaga>.Instance);
-            var structuredEvent = await _extractStructuredHandler.Handle(structuredCommand, CancellationToken.None);
+            var structuredResult = await _extractStructuredHandler.Handle(structuredCommand, CancellationToken.None);
+            var structuredEvent = structuredResult.Should().BeOfType<StructuredDataExtractedEvent>().Subject;
             await Db.SaveChangesAsync();
             Db.ChangeTracker.Clear();
 
@@ -302,6 +345,48 @@ public class FileProcessingSagaTests
             var persistedSaga = await LoadSagaAsync(saga.Id);
             var moveCommand = persistedSaga.Handle(failureEvent, NullLogger<FileProcessingSaga>.Instance);
             moveCommand.Should().BeNull();
+            await Db.SaveChangesAsync();
+            Db.ChangeTracker.Clear();
+
+            return (saga.Id, failureEvent);
+        }
+
+        public async Task<(Guid SagaId, FileProcessingFailedEvent FailureEvent)> FailStructuredExtractionAsync(string filePath)
+        {
+            var detectedEvent = new FileDetectedEvent(filePath, Path.GetFileName(filePath), DateTime.UtcNow);
+            var (saga, detectCommand) = FileProcessingSaga.Start(detectedEvent, NullLogger<FileProcessingSaga>.Instance);
+
+            Db.SagaStates.Add(saga);
+            await Db.SaveChangesAsync();
+            Db.ChangeTracker.Clear();
+
+            var typeResult = await _detectHandler.Handle(detectCommand, CancellationToken.None);
+            var typeEvent = typeResult.Should().BeOfType<FileTypeIdentifiedEvent>().Subject;
+            await Db.SaveChangesAsync();
+            Db.ChangeTracker.Clear();
+
+            var persistedSaga = await LoadSagaAsync(saga.Id);
+            var extractCommand = persistedSaga.Handle(typeEvent, NullLogger<FileProcessingSaga>.Instance);
+            var extractResult = await _extractHandler.Handle(extractCommand, CancellationToken.None);
+            var extractionEvent = extractResult.Should().BeOfType<ExtractionCompletedEvent>().Subject;
+            await Db.SaveChangesAsync();
+            Db.ChangeTracker.Clear();
+
+            persistedSaga = await LoadSagaAsync(saga.Id);
+            var classifyCommand = persistedSaga.Handle(extractionEvent, NullLogger<FileProcessingSaga>.Instance);
+            var classificationEvent = await _classifyHandler.Handle(classifyCommand, CancellationToken.None);
+            await Db.SaveChangesAsync();
+            Db.ChangeTracker.Clear();
+
+            persistedSaga = await LoadSagaAsync(saga.Id);
+            var structuredCommand = persistedSaga.Handle(classificationEvent, NullLogger<FileProcessingSaga>.Instance);
+            var structuredResult = await _extractStructuredHandler.Handle(structuredCommand, CancellationToken.None);
+            var failureEvent = structuredResult.Should().BeOfType<FileProcessingFailedEvent>().Subject;
+            await Db.SaveChangesAsync();
+            Db.ChangeTracker.Clear();
+
+            persistedSaga = await LoadSagaAsync(saga.Id);
+            persistedSaga.Handle(failureEvent, NullLogger<FileProcessingSaga>.Instance);
             await Db.SaveChangesAsync();
             Db.ChangeTracker.Clear();
 

@@ -129,9 +129,18 @@ public class FileProcessingSaga : Wolverine.Saga
         Status = ProcessingStatus.Failed;
         RetryCount++;
 
-        logger.LogError(
-            "File {FileName} failed at step {Step}: {Error}",
-            FileName, @event.Step, @event.Error);
+        if (@event.Error.StartsWith("Duplicate file:", StringComparison.Ordinal))
+        {
+            logger.LogWarning(
+                "File {FileName} skipped at step {Step}: {Error}",
+                FileName, @event.Step, @event.Error);
+        }
+        else
+        {
+            logger.LogError(
+                "File {FileName} failed at step {Step}: {Error}",
+                FileName, @event.Step, @event.Error);
+        }
 
         MarkCompleted();
 

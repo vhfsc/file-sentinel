@@ -3,6 +3,7 @@ using FileSentinel.Application.Features.FileProcessing.Saga;
 using FileSentinel.Application.Processing;
 using FileSentinel.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
+using Wolverine.Attributes;
 
 namespace FileSentinel.Infrastructure.Processing;
 
@@ -122,10 +123,12 @@ public class ExtractStructuredDataHandler
         _pipeline = pipeline;
     }
 
-    public async Task<StructuredDataExtractedEvent> Handle(ExtractStructuredDataCommand command, CancellationToken ct)
+    [MessageTimeout(900)]
+    public async Task<object> Handle(ExtractStructuredDataCommand command, CancellationToken ct)
     {
-        var saga = await LoadStateAsync(command.SagaId, ct)
-            ?? throw new InvalidOperationException($"Saga state {command.SagaId} not found");
+        var saga = await LoadStateAsync(command.SagaId, ct);
+        if (saga is null)
+            return new FileProcessingFailedEvent(command.SagaId, command.FilePath, "StructuredExtraction", "Saga state not found");
 
         var state = saga.ToState();
         state.ExtractedText = command.ExtractedText;
@@ -133,14 +136,27 @@ public class ExtractStructuredDataHandler
         state.DocumentType = command.DocumentType;
         state.SkillName = command.SkillName;
 
-        var result = await _pipeline.ExtractStructuredDataAsync(state, ct);
-        saga.Apply(state);
-        return new StructuredDataExtractedEvent(
-            command.SagaId,
-            state.StructuredDataJson,
-            state.ConfidenceDataJson,
-            result.Summary,
-            [.. result.Tags]);
+        try
+        {
+            var result = await _pipeline.ExtractStructuredDataAsync(state, ct);
+            saga.Apply(state);
+            return new StructuredDataExtractedEvent(
+                command.SagaId,
+                state.StructuredDataJson,
+                state.ConfidenceDataJson,
+                result.Summary,
+                [.. result.Tags]);
+        }
+        catch (Exception ex)
+        {
+            var error = ex is OperationCanceledException
+                ? "Structured extraction timed out or was cancelled before completion."
+                : $"Structured extraction failed: {ex.Message}";
+
+            _pipeline.MarkFailed(state, "StructuredExtraction", error);
+            saga.Apply(state);
+            return new FileProcessingFailedEvent(command.SagaId, state.FilePath, "StructuredExtraction", error);
+        }
     }
 
     private Task<FileProcessingSaga?> LoadStateAsync(Guid sagaId, CancellationToken ct)

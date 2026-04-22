@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Serilog;
 using FileSentinel.Infrastructure;
 using FileSentinel.Infrastructure.Data;
@@ -23,10 +24,14 @@ public class Program
 
         // Configure Serilog — only write to Console in service mode (no TUI)
         var logConfig = new LoggerConfiguration()
-            .MinimumLevel.Debug()
+            .MinimumLevel.Information()
             .MinimumLevel.Override("Microsoft", Serilog.Events.LogEventLevel.Warning)
             .MinimumLevel.Override("System", Serilog.Events.LogEventLevel.Warning)
             .MinimumLevel.Override("Microsoft.EntityFrameworkCore", Serilog.Events.LogEventLevel.Warning)
+            .Filter.ByExcluding(logEvent =>
+                logEvent.Properties.TryGetValue("SourceContext", out var sourceContext)
+                && sourceContext.ToString().Contains("Microsoft.EntityFrameworkCore.Model.Validation", StringComparison.Ordinal)
+                && logEvent.RenderMessage().Contains("SQLite does not support schemas", StringComparison.Ordinal))
             .Enrich.FromLogContext()
             .WriteTo.File("logs/filesentinel-.log",
                 rollingInterval: RollingInterval.Day,
@@ -135,7 +140,13 @@ internal static class SerilogExtensions
 {
     public static IServiceCollection UseSerilog(this IServiceCollection services, Serilog.ILogger logger)
     {
-        services.AddLogging(builder => builder.AddSerilog(logger, dispose: false));
+        services.AddLogging(builder =>
+        {
+            builder.ClearProviders();
+            builder.AddFilter("Microsoft.EntityFrameworkCore.Model.Validation", LogLevel.Error);
+            builder.AddSerilog(logger, dispose: false);
+        });
+
         return services;
     }
 }
