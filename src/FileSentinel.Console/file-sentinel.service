@@ -1,0 +1,15 @@
+[Unit]
+Description=File Sentinel - AI File Organization Service
+After=network.target
+
+[Service]
+Type=notify
+ExecStart=/opt/file-sentinel/FileSentinel.Console --service
+WorkingDirectory=/opt/file-sentinel
+Restart=on-failure
+RestartSec=10
+User=filesentinel
+Environment=DOTNET_ENVIRONMENT=Production
+
+[Install]
+WantedBy=multi-user.target

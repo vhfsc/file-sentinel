@@ -1,0 +1,64 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+*.cache
+*.vs/
+*.DotSettings.user
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.sln.docstates
+
+# Build
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+# NuGet
+*.nupkg
+*.snupkg
+.nuget/
+packages/
+
+# Runtime data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# User-specific settings (use appsettings.template.json as reference)
+appsettings.json
+!**/appsettings.template.json
+
+# Logs
+logs/
+*.log
+
+# Processed files
+processed/
+_processed/
+_failed/
+
+# OS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+*.tmp
+
+# Test results
+TestResults/
+coverage/
+publish/
