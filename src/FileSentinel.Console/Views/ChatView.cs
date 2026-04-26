@@ -10,8 +10,12 @@ public class ChatView : View, IRefreshable
     private readonly IServiceProvider _services;
     private readonly TextView _chatDisplay;
     private readonly TextField _inputField;
+    private readonly Label _focusLabel;
     private readonly Label _statusLabel;
     private readonly List<(string Role, string Text)> _conversationHistory = [];
+    private readonly List<string> _frozenFiles = [];
+    private readonly List<string> _frozenTags = [];
+    private readonly List<string> _recentContextFiles = [];
 
     // Autocomplete cache
     private List<string> _fileNames = [];
@@ -28,7 +32,7 @@ public class ChatView : View, IRefreshable
             X = 0,
             Y = 0,
             Width = Dim.Fill(),
-            Height = Dim.Fill(3)
+            Height = Dim.Fill(4)
         };
 
         _chatDisplay = new TextView
@@ -45,6 +49,7 @@ public class ChatView : View, IRefreshable
         AppendToDisplay("Welcome to File Sentinel Chat! Ask questions about your processed files.");
         AppendToDisplay("Examples: \"How many invoices do I have?\" or \"Summarize the latest receipt\"");
         AppendToDisplay("Tip: Use @file:filename to target a specific file, #tag to filter by tag");
+        AppendToDisplay("     Explicit targets stay frozen for the current chat until you clear the focus");
         AppendToDisplay("     Press Tab or Ctrl+Space to autocomplete file/tag names");
         AppendToDisplay("     \"sum the values of all #electricity bills\" or \"@file:edp_bill.pdf what is the total?\"");
         AppendToDisplay(new string('─', 70));
@@ -79,6 +84,22 @@ public class ChatView : View, IRefreshable
         };
         newChatButton.Clicked += () => ClearConversation();
 
+        var clearFocusButton = new Button("Clear Focus")
+        {
+            X = Pos.AnchorEnd(24),
+            Y = 0
+        };
+        clearFocusButton.Clicked += () => ClearFocus();
+
+        _focusLabel = new Label("")
+        {
+            X = 0,
+            Y = Pos.AnchorEnd(3),
+            Width = Dim.Fill(),
+            TextAlignment = TextAlignment.Left
+        };
+        UpdateFocusLabel();
+
         _statusLabel = new Label("")
         {
             X = 0,
@@ -86,7 +107,7 @@ public class ChatView : View, IRefreshable
             Width = Dim.Fill()
         };
 
-        Add(chatFrame, inputLabel, _inputField, sendButton, newChatButton, _statusLabel);
+        Add(chatFrame, inputLabel, _inputField, sendButton, newChatButton, clearFocusButton, _focusLabel, _statusLabel);
 
         // Handle Enter key and autocomplete triggers
         _inputField.KeyPress += (e) =>
@@ -319,11 +340,15 @@ public class ChatView : View, IRefreshable
         var (_, targetFiles, targetTags) = RagQueryHandler.ParseQueryDirectives(query);
         if (targetFiles.Count > 0 || targetTags.Count > 0)
         {
-            var targets = new List<string>();
-            if (targetFiles.Count > 0) targets.Add($"files: {string.Join(", ", targetFiles)}");
-            if (targetTags.Count > 0) targets.Add($"tags: {string.Join(", ", targetTags)}");
-            AppendToDisplay($"    [Targeting {string.Join(" + ", targets)}]");
+            FreezeTargets(targetFiles, targetTags);
+            AppendToDisplay($"    [Targeting {FormatTargetSummary(targetFiles, targetTags)}]");
         }
+        else if (_frozenFiles.Count > 0 || _frozenTags.Count > 0)
+        {
+            AppendToDisplay($"    [Using frozen focus: {FormatTargetSummary(_frozenFiles, _frozenTags)}]");
+        }
+
+        var effectiveQuery = BuildEffectiveQuery(query, targetFiles, targetTags);
 
         Task.Run(async () =>
         {
@@ -333,7 +358,7 @@ public class ChatView : View, IRefreshable
                 var rag = scope.ServiceProvider.GetRequiredService<RagQueryHandler>();
 
                 // Pass conversation history for multi-turn context
-                var result = await rag.QueryAsync(query!, _conversationHistory);
+                var result = await rag.QueryAsync(effectiveQuery, _conversationHistory);
 
                 Terminal.Gui.Application.MainLoop.Invoke(() =>
                 {
@@ -341,6 +366,9 @@ public class ChatView : View, IRefreshable
                     {
                         var response = result.Value;
                         _conversationHistory.Add(("assistant", response.Answer));
+
+                        if (_frozenFiles.Count == 0 && _frozenTags.Count == 0)
+                            SetRecentContextFiles(response.SourceFiles);
 
                         AppendToDisplay($"\nAI: {response.Answer}");
 
@@ -367,6 +395,7 @@ public class ChatView : View, IRefreshable
 
                     AppendToDisplay(new string('─', 70));
                     ScrollToBottom();
+                    UpdateFocusLabel();
                     _statusLabel.Text = "";
                 });
             }
@@ -385,10 +414,111 @@ public class ChatView : View, IRefreshable
     {
         _conversationHistory.Clear();
         _chatDisplay.Text = "";
+        _frozenFiles.Clear();
+        _frozenTags.Clear();
+        _recentContextFiles.Clear();
         AppendToDisplay("New conversation started. Ask anything about your files!");
         AppendToDisplay(new string('─', 70));
+        UpdateFocusLabel();
         _inputField.SetFocus();
     }
+
+    private void ClearFocus()
+    {
+        _frozenFiles.Clear();
+        _frozenTags.Clear();
+        _recentContextFiles.Clear();
+        UpdateFocusLabel();
+        _statusLabel.Text = "Frozen focus cleared. The next message will use generic retrieval.";
+    }
+
+    private void FreezeTargets(IEnumerable<string> files, IEnumerable<string> tags)
+    {
+        _frozenFiles.Clear();
+        _frozenFiles.AddRange(files.Where(f => !string.IsNullOrWhiteSpace(f)).Distinct(StringComparer.OrdinalIgnoreCase));
+
+        _frozenTags.Clear();
+        _frozenTags.AddRange(tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase));
+
+        _recentContextFiles.Clear();
+        UpdateFocusLabel();
+    }
+
+    private void SetRecentContextFiles(IReadOnlyList<string>? files)
+    {
+        _recentContextFiles.Clear();
+        if (files is null)
+        {
+            UpdateFocusLabel();
+            return;
+        }
+
+        _recentContextFiles.AddRange(files
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(5));
+        UpdateFocusLabel();
+    }
+
+    private string BuildEffectiveQuery(string rawQuery, IReadOnlyList<string> explicitFiles, IReadOnlyList<string> explicitTags)
+    {
+        if (explicitFiles.Count > 0 || explicitTags.Count > 0)
+            return rawQuery;
+
+        if (_frozenFiles.Count == 0 && _frozenTags.Count == 0)
+            return rawQuery;
+
+        var frozenDirectives = new List<string>();
+        frozenDirectives.AddRange(_frozenFiles.Select(file => $"@file:{FormatFileDirective(file)}"));
+        frozenDirectives.AddRange(_frozenTags.Select(tag => $"#{tag}"));
+
+        return $"{string.Join(" ", frozenDirectives)} {rawQuery}".Trim();
+    }
+
+    private void UpdateFocusLabel()
+    {
+        if (_frozenFiles.Count > 0 || _frozenTags.Count > 0)
+        {
+            _focusLabel.Text = $"Focus: {FormatTargetSummary(_frozenFiles, _frozenTags)} (frozen for this chat)";
+            return;
+        }
+
+        if (_recentContextFiles.Count > 0)
+        {
+            _focusLabel.Text = $"Recent context: {FormatItemList(_recentContextFiles)}";
+            return;
+        }
+
+        _focusLabel.Text = "Focus: generic search (no frozen files or tags)";
+    }
+
+    private static string FormatTargetSummary(IEnumerable<string> files, IEnumerable<string> tags)
+    {
+        var parts = new List<string>();
+        var fileList = files.Where(f => !string.IsNullOrWhiteSpace(f)).ToList();
+        var tagList = tags.Where(t => !string.IsNullOrWhiteSpace(t)).ToList();
+
+        if (fileList.Count > 0)
+            parts.Add($"files {FormatItemList(fileList)}");
+        if (tagList.Count > 0)
+            parts.Add($"tags {FormatItemList(tagList.Select(tag => $"#{tag}").ToList())}");
+
+        return parts.Count == 0 ? "none" : string.Join(" + ", parts);
+    }
+
+    private static string FormatItemList(IReadOnlyList<string> items, int maxVisible = 3)
+    {
+        if (items.Count == 0)
+            return "none";
+
+        var visible = items.Take(maxVisible).ToList();
+        return items.Count > maxVisible
+            ? $"{string.Join(", ", visible)}, +{items.Count - maxVisible} more"
+            : string.Join(", ", visible);
+    }
+
+    private static string FormatFileDirective(string fileName)
+        => fileName.Contains(' ') ? $"\"{fileName}\"" : fileName;
 
     public void Refresh()
     {
