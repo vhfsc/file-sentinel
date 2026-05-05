@@ -149,7 +149,7 @@ public record StoreProcessedFileCommand(Guid SagaId);
 
 // Compensation
 public record MarkFileFailedCommand(Guid SagaId, string Reason);
-public record MoveToFailedFolderCommand(string FilePath, string Reason);
+public record MoveToFailedFolderCommand(Guid SagaId, string FilePath, string Error);
 ```
 
 ---
@@ -187,6 +187,7 @@ public class FileProcessingSaga : Wolverine.Saga
             FilePath = @event.FilePath,
             FileName = @event.FileName,
             ForceReprocess = @event.ForceReprocess,
+            PreferredDocumentType = @event.PreferredDocumentType,
             Status = ProcessingStatus.Detected,
             DetectedAt = @event.DetectedAt,
             StartedAt = DateTime.UtcNow
@@ -194,7 +195,11 @@ public class FileProcessingSaga : Wolverine.Saga
 
         logger.LogInformation("Starting file processing saga {SagaId} for {File}", state.Id, state.FileName);
 
-        return (state, new DetectFileTypeCommand(state.Id, @event.FilePath, @event.ForceReprocess));
+        return (state, new DetectFileTypeCommand(
+            state.Id,
+            @event.FilePath,
+            @event.ForceReprocess,
+            @event.PreferredDocumentType));
     }
 
     // ─── STEP 2: Type identified → Extract raw content ───
@@ -212,6 +217,14 @@ public class FileProcessingSaga : Wolverine.Saga
 
         return new ExtractFileContentCommand(Id, FilePath, @event.Category);
     }
+
+    // Current implementation notes:
+    // - Explicit reprocess can carry PreferredDocumentType when the user has already corrected
+    //   the document type to one that maps to an existing skill.
+    // - FileProcessingPipeline reuses that mapped skill during forced reprocess and can skip a
+    //   fresh classification pass for that file.
+    // - Failed-folder movement is now decided centrally by ShouldMoveToFailedFolder(...), which
+    //   returns false when KeepFilesInPlace=true, including saga compensation paths.
 
     // ─── STEP 3: Content extracted → Classify document type ───
     public ClassifyDocumentCommand Handle(

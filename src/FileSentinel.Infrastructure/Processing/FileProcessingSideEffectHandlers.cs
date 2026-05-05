@@ -52,12 +52,16 @@ public class FileStoredSideEffectHandler
 
         try
         {
-            await _learningService.LearnFromSuccessfulProcessingAsync(processedFile.DocumentType, processedFile.StructuredDataJson, ct);
-            if (_skillRegistry.GetSkillNameForDocumentType(processedFile.DocumentType) is null)
+            var canonicalDocumentType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(
+                _skillRegistry,
+                processedFile.DocumentType) ?? processedFile.DocumentType;
+
+            await _learningService.LearnFromSuccessfulProcessingAsync(canonicalDocumentType, processedFile.StructuredDataJson, ct);
+            if (_skillRegistry.GetSkillNameForDocumentType(canonicalDocumentType) is null)
             {
                 var created = await _learningService.AutoCreateSkillFromExtractionAsync(processedFile, ct);
                 if (created)
-                    _logger.LogInformation("Auto-created skill for new type: {Type}", processedFile.DocumentType);
+                    _logger.LogInformation("Auto-created skill for new type: {Type}", canonicalDocumentType);
             }
         }
         catch (Exception ex)

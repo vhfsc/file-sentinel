@@ -22,7 +22,12 @@ public class DetectFileTypeHandler
     {
         var saga = await LoadStateAsync(command.SagaId, ct);
         if (saga is null)
-            return new FileProcessingFailedEvent(command.SagaId, command.FilePath, "Detection", "Saga state not found");
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                command.FilePath,
+                "Detection",
+                "Saga state not found",
+                _pipeline.ShouldMoveToFailedFolder("Saga state not found", command.FilePath));
 
         var state = saga.ToState();
         var result = await _pipeline.DetectFileTypeAsync(state, command.ForceReprocess, ct);
@@ -37,7 +42,7 @@ public class DetectFileTypeHandler
                 command.FilePath,
                 "Detection",
                 error,
-                !error.StartsWith("Duplicate file:", StringComparison.Ordinal));
+                _pipeline.ShouldMoveToFailedFolder(error, command.FilePath));
         }
 
         return new FileTypeIdentifiedEvent(command.SagaId, result.Value.Category, result.Value.MimeType, result.Value.FileHash);
@@ -62,7 +67,12 @@ public class ExtractFileContentHandler
     {
         var saga = await LoadStateAsync(command.SagaId, ct);
         if (saga is null)
-            return new FileProcessingFailedEvent(command.SagaId, command.FilePath, "Extraction", "Saga state not found");
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                command.FilePath,
+                "Extraction",
+                "Saga state not found",
+                _pipeline.ShouldMoveToFailedFolder("Saga state not found", command.FilePath));
 
         var state = saga.ToState();
         state.FileCategory = command.Category;
@@ -73,7 +83,12 @@ public class ExtractFileContentHandler
             var error = result.Errors.First().Message;
             _pipeline.MarkFailed(state, "Extraction", error);
             saga.Apply(state);
-            return new FileProcessingFailedEvent(command.SagaId, command.FilePath, "Extraction", error);
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                command.FilePath,
+                "Extraction",
+                error,
+                _pipeline.ShouldMoveToFailedFolder(error, command.FilePath));
         }
 
         return new ExtractionCompletedEvent(command.SagaId, result.Value);
@@ -128,7 +143,12 @@ public class ExtractStructuredDataHandler
     {
         var saga = await LoadStateAsync(command.SagaId, ct);
         if (saga is null)
-            return new FileProcessingFailedEvent(command.SagaId, command.FilePath, "StructuredExtraction", "Saga state not found");
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                command.FilePath,
+                "StructuredExtraction",
+                "Saga state not found",
+                _pipeline.ShouldMoveToFailedFolder("Saga state not found", command.FilePath));
 
         var state = saga.ToState();
         state.ExtractedText = command.ExtractedText;
@@ -155,7 +175,12 @@ public class ExtractStructuredDataHandler
 
             _pipeline.MarkFailed(state, "StructuredExtraction", error);
             saga.Apply(state);
-            return new FileProcessingFailedEvent(command.SagaId, state.FilePath, "StructuredExtraction", error);
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                state.FilePath,
+                "StructuredExtraction",
+                error,
+                _pipeline.ShouldMoveToFailedFolder(error, state.FilePath));
         }
     }
 
@@ -178,7 +203,12 @@ public class StoreProcessedFileHandler
     {
         var saga = await LoadStateAsync(command.SagaId, ct);
         if (saga is null)
-            return new FileProcessingFailedEvent(command.SagaId, string.Empty, "Storage", "Saga state not found");
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                string.Empty,
+                "Storage",
+                "Saga state not found",
+                _pipeline.ShouldMoveToFailedFolder("Saga state not found", string.Empty));
 
         var state = saga.ToState();
         var result = await _pipeline.StoreProcessedFileAsync(state, ct);
@@ -188,7 +218,12 @@ public class StoreProcessedFileHandler
             var error = result.Errors.First().Message;
             _pipeline.MarkFailed(state, "Storage", error);
             saga.Apply(state);
-            return new FileProcessingFailedEvent(command.SagaId, state.FilePath, "Storage", error);
+            return new FileProcessingFailedEvent(
+                command.SagaId,
+                state.FilePath,
+                "Storage",
+                error,
+                _pipeline.ShouldMoveToFailedFolder(error, state.FilePath));
         }
 
         return new FileStoredEvent(command.SagaId, result.Value.Id, state.FilePath);

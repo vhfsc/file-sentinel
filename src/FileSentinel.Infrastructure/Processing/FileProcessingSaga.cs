@@ -1,5 +1,8 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using FluentResults;
 using Microsoft.Extensions.Logging;
 using FileSentinel.Application.Configuration;
@@ -8,7 +11,9 @@ using FileSentinel.Application.Processing;
 using FileSentinel.Application.Queries;
 using FileSentinel.Domain;
 using FileSentinel.Infrastructure.Rag;
+using FileSentinel.Infrastructure.Skills;
 using Microsoft.Extensions.Options;
+using SkiaSharp;
 
 namespace FileSentinel.Infrastructure.Processing;
 
@@ -93,6 +98,25 @@ public record PipelineMetricsSnapshot(
 public class FileProcessingPipeline
 {
     private const string DocumentClassifierSkillName = "document-classifier";
+    private static readonly HashSet<string> ImageClassificationExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"
+    };
+    private static readonly string[] BillingClassificationAnchors =
+    [
+        "bill", "invoice", "fatura", "account", "total", "amount", "due", "consumption", "consumo",
+        "provider", "electricity", "water", "gas", "internet", "phone", "tv", "kw", "kwh", "€", "$"
+    ];
+    private static readonly string[] TechnicalClassificationAnchors =
+    [
+        "cap", "mof", "mocq", "moma", "mom", "mot", "estrutura", "project", "projeto",
+        "labor", "labour", "hours", "horas", "work", "manual_labor"
+    ];
+    private static readonly string[] GenericDocumentClassificationAnchors =
+    [
+        "contract", "resume", "curriculum", "report", "declaration", "manual", "recipe", "faq",
+        "question", "answer", "receipt", "merchant", "invoice#", "invoice number"
+    ];
 
     private readonly IFileTypeDetector _detector;
     private readonly IEnumerable<IContentExtractor> _extractors;
@@ -485,6 +509,41 @@ public class FileProcessingPipeline
         NotifyState(state);
 
         var stepStopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        if (state.ForceReprocess && !string.IsNullOrWhiteSpace(state.PreferredDocumentType))
+        {
+            var preferredType = state.PreferredDocumentType.Trim();
+            var preferredSkill = _skillRegistry.GetSkillNameForDocumentType(preferredType);
+            if (!string.IsNullOrWhiteSpace(preferredSkill))
+            {
+                state.StepTimings["Classify"] = stepStopwatch.Elapsed;
+                state.DocumentType = preferredType;
+                state.ClassificationConfidence = 1.0;
+                state.SkillName = preferredSkill;
+                state.Status = ProcessingStatus.Classified;
+                NotifyState(state);
+
+                _logger.LogInformation(
+                    "Using preferred document type {Type} for {File} during reprocess with skill {Skill}",
+                    state.DocumentType,
+                    state.FileName,
+                    state.SkillName);
+
+                return new ClassificationResult
+                {
+                    Type = state.DocumentType,
+                    DocumentType = state.DocumentType,
+                    Confidence = state.ClassificationConfidence,
+                    Reasoning = "User-selected document type reused during reprocess"
+                };
+            }
+
+            _logger.LogWarning(
+                "Preferred document type {Type} for {File} has no mapped skill; falling back to model classification",
+                preferredType,
+                state.FileName);
+        }
+
         var classifyResult = await ClassifyAsync(state.ExtractedText, state.FilePath, ct);
         state.StepTimings["Classify"] = stepStopwatch.Elapsed;
 
@@ -549,6 +608,12 @@ public class FileProcessingPipeline
                 _logger.LogInformation("Rebuilding JSON from {Count} flat fields (LLM skipped nested wrapper)",
                     sr.ExtensionData.Count);
                 sr.Json = JsonSerializer.SerializeToElement(sr.ExtensionData);
+            }
+
+            if (!string.IsNullOrWhiteSpace(state.SkillName))
+            {
+                var skillInstructions = await _skillRegistry.GetSkillInstructionsAsync(state.SkillName, ct) ?? string.Empty;
+                sr = NormalizeStructuredResultForSkill(sr, skillInstructions);
             }
 
             state.StructuredDataJson = sr.Json.ValueKind != JsonValueKind.Undefined
@@ -757,9 +822,53 @@ public class FileProcessingPipeline
             _logger.LogDebug("Normalized classification type {RawType} -> {NormalizedType}", rawType, normalizedType);
         }
 
-        result.Value.Type = normalizedType;
+        var adjustedType = AdjustClassificationForSparseImageText(normalizedType, text, extension);
+        if (!string.Equals(normalizedType, adjustedType, StringComparison.Ordinal))
+        {
+            _logger.LogInformation(
+                "Adjusted sparse image classification for {File} from {OriginalType} to {AdjustedType} because OCR text was short and lacked document anchors",
+                fileName,
+                normalizedType,
+                adjustedType);
+
+            result.Value.Confidence = Math.Min(result.Value.Confidence, 0.6);
+            result.Value.Reasoning = string.IsNullOrWhiteSpace(result.Value.Reasoning)
+                ? "Sparse image text lacked document anchors; treated as Photo."
+                : result.Value.Reasoning + " Sparse image text lacked document anchors; treated as Photo.";
+        }
+
+        result.Value.Type = adjustedType;
         return result;
     }
+
+    private static string AdjustClassificationForSparseImageText(string normalizedType, string extractedText, string extension)
+    {
+        if (!ImageClassificationExtensions.Contains(extension)
+            || string.Equals(normalizedType, WellKnownDocumentTypes.Photo, StringComparison.OrdinalIgnoreCase))
+        {
+            return normalizedType;
+        }
+
+        var cleanText = CleanExtractedText(extractedText);
+        if (string.IsNullOrWhiteSpace(cleanText))
+            return WellKnownDocumentTypes.Photo;
+
+        if (cleanText.Length > 80)
+            return normalizedType;
+
+        if (ContainsClassificationAnchor(cleanText, BillingClassificationAnchors)
+            || ContainsClassificationAnchor(cleanText, TechnicalClassificationAnchors)
+            || ContainsClassificationAnchor(cleanText, GenericDocumentClassificationAnchors))
+        {
+            return normalizedType;
+        }
+
+        var tokenCount = Regex.Matches(cleanText, @"\p{L}[\p{L}\p{Nd}/-]*").Count;
+        return tokenCount < 8 ? WellKnownDocumentTypes.Photo : normalizedType;
+    }
+
+    private static bool ContainsClassificationAnchor(string text, IEnumerable<string> anchors)
+        => anchors.Any(anchor => text.Contains(anchor, StringComparison.OrdinalIgnoreCase));
 
     internal List<(string Type, string Description)> BuildClassificationCategories()
     {
@@ -922,12 +1031,64 @@ public class FileProcessingPipeline
 
     private async Task<Result<StructuredResult>> ExtractStructuredAsync(FileProcessingState state, CancellationToken ct)
     {
-        var skillInstructions = "";
+        var parsedSkillInstructions = new ParsedSkillInstructions(string.Empty, new SkillInstructionOptions());
         if (!string.IsNullOrEmpty(state.SkillName))
         {
             var instructions = await _skillRegistry.GetSkillInstructionsAsync(state.SkillName, ct);
-            if (instructions is not null)
-                skillInstructions = $"\n\nSkill-specific extraction instructions:\n{instructions}";
+            parsedSkillInstructions = SkillInstructionOptionsParser.Parse(instructions);
+        }
+
+        var skillContract = SkillExtractionContractParser.Parse(parsedSkillInstructions.Instructions);
+        var skillContractGuidance = BuildSkillContractGuidance(skillContract);
+        var exampleResponse = BuildStructuredVisionExampleResponse(skillContract);
+
+        var skillInstructions = string.IsNullOrWhiteSpace(parsedSkillInstructions.Instructions)
+            ? ""
+            : $"\n\nSkill-specific extraction instructions:\n{parsedSkillInstructions.Instructions}";
+
+        if (parsedSkillInstructions.Options.StructuredVisionMode != StructuredVisionMode.Off)
+        {
+            if (!CanUseStructuredVision(state, out var structuredVisionReason))
+            {
+                if (parsedSkillInstructions.Options.StructuredVisionMode == StructuredVisionMode.Force)
+                {
+                    return Result.Fail<StructuredResult>(
+                        $"Structured vision is forced for skill '{state.SkillName}', but it cannot run: {structuredVisionReason}");
+                }
+
+                _logger.LogInformation(
+                    "Structured vision is preferred for {File} but skipped: {Reason}. Falling back to text extraction.",
+                    state.FileName,
+                    structuredVisionReason);
+            }
+            else
+            {
+                var structuredVisionResult = await ExtractStructuredFromImageAsync(
+                    state,
+                    parsedSkillInstructions.Instructions,
+                    skillContract,
+                    parsedSkillInstructions.Options,
+                    ct);
+                if (structuredVisionResult.IsSuccess
+                    && !string.IsNullOrWhiteSpace(structuredVisionResult.Value.Summary)
+                    && structuredVisionResult.Value.Tags.Count > 0)
+                {
+                    _logger.LogInformation("Structured image extraction succeeded for {File} using skill {Skill} in {Mode} mode",
+                        state.FileName, state.SkillName, parsedSkillInstructions.Options.StructuredVisionMode);
+                    return structuredVisionResult;
+                }
+
+                if (parsedSkillInstructions.Options.StructuredVisionMode == StructuredVisionMode.Force)
+                {
+                    return structuredVisionResult.IsFailed
+                        ? structuredVisionResult
+                        : Result.Fail<StructuredResult>(
+                            $"Structured vision is forced for skill '{state.SkillName}', but it returned incomplete structured data.");
+                }
+
+                _logger.LogWarning("Structured vision extraction failed or returned incomplete data for {File}; falling back to text extraction",
+                    state.FileName);
+            }
         }
 
         // Clean the text: remove binary noise, excessive whitespace, non-printable chars
@@ -938,11 +1099,15 @@ public class FileProcessingPipeline
             "You are a document data extraction system. Your job is to extract structured information from document text.\n" +
             $"Document type: {state.DocumentType}\n" +
             skillInstructions + "\n\n" +
+            skillContractGuidance + "\n" +
             "IMPORTANT RULES:\n" +
             "- The text may contain OCR artifacts, encoding noise, or garbled characters. IGNORE those sections and focus on the readable content.\n" +
             "- Markers like [BARCODE_DATA], [ENCODED_DATA_REMOVED], [REF_CODE] indicate removed binary data — skip them.\n" +
             "- Respond in the SAME LANGUAGE as the document content.\n" +
             "- NEVER return an error message. Always extract whatever information you can find.\n\n" +
+            "- Use the required fields and validation rules from the skill contract as the schema of truth.\n" +
+            "- If a required field is unreadable or missing, include it with null instead of inventing a value.\n" +
+            "- Any example values in the skill are schema placeholders only; do not copy them unless they are explicitly present in the document text.\n\n" +
             "EXTRACT these 3 fields:\n" +
             "1. \"summary\": 3-5 sentences covering the document's purpose, key details (names, amounts, dates, entities).\n" +
             "2. \"tags\": array of 4-8 descriptive tags including category, sub-category, key entities, and date descriptors.\n" +
@@ -957,7 +1122,9 @@ public class FileProcessingPipeline
             "The extracted fields MUST go inside the \"json\" object, NOT at the top level.\n" +
             "Any \"Output Format\" instructions in the skill above are describing what goes INSIDE the \"json\" key.\n\n" +
             "EXAMPLE response format:\n" +
-            "{\"summary\": \"Water bill from ...\", \"tags\": [\"bill\", \"water\"], \"json\": {\"entity_name\": \"EDP\", \"total_amount\": \"27.76\", \"_confidence\": {\"entity_name\": 1.0, \"total_amount\": 0.95}}}";
+            exampleResponse;
+
+        string? lastFailureMessage = null;
 
         // Try extraction, with one retry if the model returns an error response
         for (int attempt = 0; attempt < 2; attempt++)
@@ -965,31 +1132,823 @@ public class FileProcessingPipeline
             var result = await _llm.GenerateJsonAsync<StructuredResult>(systemPrompt, truncated, _processingOptions.ExtractionTemperature, ct);
 
             if (result.IsFailed)
-                return result;
-
-            // Check if the model returned a valid extraction (not an error message)
-            if (!string.IsNullOrWhiteSpace(result.Value.Summary) && result.Value.Tags.Count > 0)
-                return result;
-
-            // Check if JSON has an "error" field — model refused to extract
-            if (result.Value.Json.ValueKind == JsonValueKind.Undefined || 
-                string.IsNullOrWhiteSpace(result.Value.Summary))
             {
+                lastFailureMessage = result.Errors.First().Message;
                 if (attempt == 0)
                 {
-                    _logger.LogWarning("Structured extraction returned empty/error response for {Type}, retrying with shorter text",
-                        state.DocumentType);
-                    // Retry with even shorter, cleaner text
+                    _logger.LogWarning("Structured extraction failed for {Type} on first attempt: {Error}. Retrying with shorter text",
+                        state.DocumentType,
+                        lastFailureMessage);
                     truncated = cleanText.Length > 3000 ? cleanText[..3000] : cleanText;
                     continue;
                 }
+
+                break;
             }
 
+            var normalizedResult = NormalizeStructuredResultForSkill(result.Value, skillContract);
+
+            // Check if the model returned a valid extraction (not an error message)
+            if (IsStructuredResultUsableForSkill(normalizedResult, skillContract, state.ExtractedText))
+                return Result.Ok(normalizedResult);
+
+            lastFailureMessage = $"Structured extraction returned incomplete data for {state.DocumentType}.";
+
+            if (attempt == 0)
+            {
+                _logger.LogWarning("Structured extraction returned incomplete data for {Type}, retrying with shorter text",
+                    state.DocumentType);
+                truncated = cleanText.Length > 3000 ? cleanText[..3000] : cleanText;
+                continue;
+            }
+
+            break;
+        }
+
+        var contractFallback = TryExtractStructuredFromTextPattern(cleanText, state.DocumentType, skillContract);
+        if (contractFallback.IsSuccess)
+        {
+            _logger.LogInformation(
+                "Structured extraction recovered {Type} using contract-guided OCR row parsing after model output was incomplete",
+                state.DocumentType);
+            return contractFallback;
+        }
+
+        return Result.Fail<StructuredResult>(lastFailureMessage ?? "Structured extraction failed after retries");
+    }
+
+    private static bool CanUseStructuredVision(FileProcessingState state, out string reason)
+    {
+        if (state.FileCategory != FileCategory.Image)
+        {
+            reason = $"current file category is {state.FileCategory}; image-only support is implemented right now";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(state.FilePath))
+        {
+            reason = "source file path is empty";
+            return false;
+        }
+
+        if (!File.Exists(state.FilePath))
+        {
+            reason = $"source file was not found at '{state.FilePath}'";
+            return false;
+        }
+
+        reason = string.Empty;
+        return true;
+    }
+
+    private async Task<Result<StructuredResult>> ExtractStructuredFromImageAsync(
+        FileProcessingState state,
+        string skillInstructions,
+        SkillExtractionContract skillContract,
+        SkillInstructionOptions skillOptions,
+        CancellationToken ct)
+    {
+        try
+        {
+            var imageBytes = await File.ReadAllBytesAsync(state.FilePath, ct);
+            var mimeType = GetImageMimeType(state.FilePath);
+
+            var cleanText = CleanExtractedText(state.ExtractedText);
+            var extractedTextHintLimit = skillOptions.LayoutSensitive ? 800 : 1500;
+            var extractedTextHint = cleanText.Length > extractedTextHintLimit ? cleanText[..extractedTextHintLimit] : cleanText;
+            var layoutSpecificRules = BuildStructuredVisionLayoutRules(skillContract, skillOptions);
+            var contractGuidance = BuildSkillContractGuidance(skillContract);
+            var exampleResponse = BuildStructuredVisionExampleResponse(skillContract);
+            var ocrPreviewLabel = skillOptions.LayoutSensitive
+                ? "OCR text preview for label confirmation only. Do NOT use OCR token order to place values into columns:\n"
+                : "OCR text preview for fallback only:\n";
+
+            var systemPrompt =
+                "You are a document data extraction system for layout-sensitive images.\n" +
+                $"Document type: {state.DocumentType}\n" +
+                "Preserve table structure, row-to-column relationships, grouped headers, and label/value alignment.\n" +
+                "When the document contains a visible header row with repeated numeric columns, map each value by its visual cell position under the correct header.\n" +
+                "Do not shift values left or right to fill blank cells.\n" +
+                "For a visible numeric table cell that is blank, output 0 for that column rather than moving another number into it.\n" +
+                "Use null only when the cell position or header is unreadable, ambiguous, or truly absent from the document.\n" +
+                layoutSpecificRules +
+                contractGuidance + "\n" +
+                "Return ONLY valid JSON with EXACTLY these top-level keys: summary, tags, json.\n" +
+                "The extracted fields MUST go inside the json object, not at the top level.\n" +
+                "Use the visual layout in the image as the primary source of truth.\n" +
+                "Any example values in the skill instructions or response format are schema placeholders only; NEVER copy them unless they are visibly present in this image.\n" +
+                "Do not invent missing values.\n" +
+                "Before returning, review the json against the skill contract and set unreadable required values to null instead of fabricating them.\n" +
+                "ALSO include a _confidence object inside json mapping each extracted field name to a score from 0.0 to 1.0.\n" +
+                "Do not wrap the response in markdown code fences.";
+
+            var userPrompt =
+                $"Extract structured data from this image-based document.\n\n" +
+                $"Skill-specific extraction instructions:\n{skillInstructions}\n\n" +
+                "Additional rules:\n" +
+                "- Preserve table rows and columns when fields come from a grid or matrix.\n" +
+                "- Prefer the original image layout over OCR text ordering when they disagree.\n" +
+                "- Never assign numbers to columns by simple left-to-right sequence if the image shows blank cells between populated cells.\n" +
+                "- Follow the required fields and validation rules from the skill contract as the output schema.\n" +
+                "- Treat any example project number, task name, entity, or amount in the instructions as a schema illustration only. Do not copy literal example values unless they are visible in this image.\n" +
+                "- Respond in the same language as the document.\n" +
+                "- Return summary, tags, and json exactly as requested.\n\n" +
+                (string.IsNullOrWhiteSpace(extractedTextHint)
+                    ? string.Empty
+                    : $"{ocrPreviewLabel}{extractedTextHint}\n\n") +
+                "Example response format:\n" +
+                exampleResponse;
+
+            var response = await _llm.GenerateWithVisionAsync(
+                systemPrompt,
+                userPrompt,
+                imageBytes,
+                mimeType,
+                _processingOptions.VisionTemperature,
+                ct);
+
+            if (response.IsFailed)
+                return Result.Fail<StructuredResult>(response.Errors.Select(error => error.Message));
+
+            var parsedResult = TryParseStructuredResult(response.Value);
+            if (parsedResult.IsFailed)
+                return parsedResult;
+
+            var normalizedResult = NormalizeStructuredResultForSkill(parsedResult.Value, skillContract);
+            if (!IsStructuredResultCompleteForSkill(normalizedResult, skillContract)
+                || !IsStructuredResultUsableForSkill(normalizedResult, skillContract, state.ExtractedText))
+            {
+                return Result.Fail<StructuredResult>(
+                    $"Structured vision returned incomplete structured data for skill '{state.SkillName}'.");
+            }
+
+            return Result.Ok(normalizedResult);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Structured vision extraction failed for {File}", state.FileName);
+            return Result.Fail<StructuredResult>($"Structured vision extraction failed: {ex.Message}");
+        }
+    }
+
+    private static Result<StructuredResult> TryParseStructuredResult(string rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson))
+            return Result.Fail<StructuredResult>("Structured vision returned an empty response");
+
+        var sanitized = rawJson.Trim();
+        if (sanitized.StartsWith("```json", StringComparison.OrdinalIgnoreCase))
+            sanitized = sanitized[7..].Trim();
+        else if (sanitized.StartsWith("```", StringComparison.OrdinalIgnoreCase))
+            sanitized = sanitized[3..].Trim();
+
+        if (sanitized.EndsWith("```", StringComparison.OrdinalIgnoreCase))
+            sanitized = sanitized[..^3].Trim();
+
+        sanitized = System.Text.RegularExpressions.Regex.Replace(
+            sanitized,
+            @"<think>[\s\S]*?</think>",
+            string.Empty,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+
+        try
+        {
+            var result = JsonSerializer.Deserialize<StructuredResult>(sanitized, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true
+            });
+
+            return result is null
+                ? Result.Fail<StructuredResult>("Structured vision returned unreadable JSON")
+                : Result.Ok(result);
+        }
+        catch (JsonException ex)
+        {
+            return Result.Fail<StructuredResult>($"Structured vision returned invalid JSON: {ex.Message}");
+        }
+    }
+
+    private static string GetImageMimeType(string filePath)
+        => Path.GetExtension(filePath).ToLowerInvariant() switch
+        {
+            ".png" => "image/png",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".bmp" => "image/bmp",
+            ".tif" or ".tiff" => "image/tiff",
+            _ => "image/jpeg"
+        };
+
+    private static string BuildStructuredVisionLayoutRules(string skillInstructions, SkillInstructionOptions skillOptions)
+        => BuildStructuredVisionLayoutRules(SkillExtractionContractParser.Parse(skillInstructions), skillOptions);
+
+    private static string BuildStructuredVisionLayoutRules(SkillExtractionContract skillContract, SkillInstructionOptions skillOptions)
+    {
+        var rules = new List<string>();
+
+        if (skillOptions.LayoutSensitive)
+        {
+            rules.Add("This skill is marked layout-sensitive. Treat tables, matrices, and repeated rows as fixed visual structures whose alignment comes from the image, not from OCR token order.");
+        }
+
+        if (HasNestedRepeatedStructures(skillContract.RequiredFields))
+        {
+            rules.Add("When a required field is an array of objects, keep each visible row or repeated block together inside one JSON object.");
+            rules.Add("Do not shift values across sibling fields or neighboring rows just to make the JSON look complete.");
+            rules.Add("If a visibly aligned value is blank or unreadable, use null instead of copying a nearby value.");
+        }
+
+        return rules.Count == 0
+            ? string.Empty
+            : string.Join("\n", rules) + "\n";
+    }
+
+    private static string BuildSkillContractGuidance(SkillExtractionContract skillContract)
+    {
+        if (!skillContract.HasSchema && skillContract.ValidationRules.Count == 0)
+            return string.Empty;
+
+        var lines = new List<string>();
+
+        if (skillContract.RequiredFields.Count > 0)
+        {
+            lines.Add("Required JSON fields from the skill contract:");
+            AppendContractFieldLines(lines, skillContract.RequiredFields, string.Empty);
+        }
+
+        if (skillContract.OptionalFields.Count > 0)
+        {
+            lines.Add("Optional JSON fields from the skill contract:");
+            AppendContractFieldLines(lines, skillContract.OptionalFields, string.Empty);
+        }
+
+        if (skillContract.ValidationRules.Count > 0)
+        {
+            lines.Add("Validation rules from the skill contract:");
+            foreach (var rule in skillContract.ValidationRules.Take(10))
+                lines.Add(rule);
+        }
+
+        lines.Add("Treat any example JSON in the skill as schema guidance only. Never copy literal example values unless they are present in the source.");
+        return string.Join("\n", lines);
+    }
+
+    private static void AppendContractFieldLines(List<string> lines, IEnumerable<SkillFieldContract> fields, string indent)
+    {
+        foreach (var field in fields)
+        {
+            var label = field.IsArray ? $"{field.Name}[]" : field.Name;
+            lines.Add($"{indent}- {label}");
+            if (field.HasChildren)
+                AppendContractFieldLines(lines, field.Children, indent + "  ");
+        }
+    }
+
+    private static string BuildStructuredVisionExampleResponse(string skillInstructions)
+        => BuildStructuredVisionExampleResponse(SkillExtractionContractParser.Parse(skillInstructions));
+
+    private static string BuildStructuredVisionExampleResponse(SkillExtractionContract skillContract)
+    {
+        var jsonExample = skillContract.ExampleJson is not null
+            ? CreatePlaceholderNode(skillContract.ExampleJson)
+            : BuildContractSkeleton(skillContract.RequiredFields);
+
+        var jsonObject = jsonExample as JsonObject ?? new JsonObject();
+        EnsureConfidenceExample(jsonObject);
+
+        var response = new JsonObject
+        {
+            ["summary"] = "Summary based only on visible document evidence.",
+            ["tags"] = new JsonArray("document", "extracted"),
+            ["json"] = jsonObject
+        };
+
+        return response.ToJsonString();
+    }
+
+    private static JsonNode? CreatePlaceholderNode(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+            {
+                var placeholderObject = new JsonObject();
+                foreach (var property in obj)
+                    placeholderObject[property.Key] = CreatePlaceholderNode(property.Value);
+                return placeholderObject;
+            }
+
+            case JsonArray array:
+            {
+                if (array.Count == 0)
+                    return new JsonArray();
+
+                var placeholderArray = new JsonArray();
+                placeholderArray.Add(CreatePlaceholderNode(array[0]));
+                return placeholderArray;
+            }
+
+            case null:
+                return null;
+
+            default:
+            {
+                using var doc = JsonDocument.Parse(node.ToJsonString());
+                return doc.RootElement.ValueKind switch
+                {
+                    JsonValueKind.String => JsonValue.Create("<visible value>"),
+                    JsonValueKind.Number => JsonValue.Create(0),
+                    JsonValueKind.True or JsonValueKind.False => JsonValue.Create(false),
+                    JsonValueKind.Null => null,
+                    _ => null
+                };
+            }
+        }
+    }
+
+    private static JsonObject BuildContractSkeleton(IEnumerable<SkillFieldContract> fields)
+    {
+        var json = new JsonObject();
+        foreach (var field in fields)
+            json[field.Name] = BuildFieldSkeleton(field);
+
+        return json;
+    }
+
+    private static JsonNode? BuildFieldSkeleton(SkillFieldContract field)
+    {
+        if (field.IsArray)
+        {
+            if (!field.HasChildren)
+                return new JsonArray();
+
+            return new JsonArray(BuildContractSkeleton(field.Children));
+        }
+
+        if (field.HasChildren)
+            return BuildContractSkeleton(field.Children);
+
+        return null;
+    }
+
+    private static void EnsureConfidenceExample(JsonObject jsonObject)
+    {
+        if (jsonObject.ContainsKey("_confidence"))
+            return;
+
+        var confidence = new JsonObject();
+        foreach (var property in jsonObject)
+        {
+            if (string.Equals(property.Key, "_confidence", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            confidence[property.Key] = 0.0;
+        }
+
+        jsonObject["_confidence"] = confidence;
+    }
+
+    private static bool IsStructuredResultCompleteForSkill(StructuredResult result, string skillInstructions)
+        => IsStructuredResultCompleteForSkill(result, SkillExtractionContractParser.Parse(skillInstructions));
+
+    private static bool IsStructuredResultCompleteForSkill(StructuredResult result, SkillExtractionContract skillContract)
+    {
+        if (string.IsNullOrWhiteSpace(result.Summary) || result.Tags.Count == 0)
+            return false;
+
+        if (skillContract.RequiredFields.Count == 0)
+            return true;
+
+        var rootNode = TryParseJsonObject(result.Json);
+        return rootNode is not null && ValidateRequiredFields(rootNode, skillContract.RequiredFields);
+    }
+
+    private static bool IsStructuredResultUsableForSkill(StructuredResult result, string skillInstructions)
+        => IsStructuredResultUsableForSkill(result, SkillExtractionContractParser.Parse(skillInstructions), null);
+
+    private static bool IsStructuredResultUsableForSkill(
+        StructuredResult result,
+        SkillExtractionContract skillContract,
+        string? sourceText)
+    {
+        if (!IsStructuredResultCompleteForSkill(result, skillContract))
+            return false;
+
+        var rootNode = TryParseJsonObject(result.Json);
+        if (rootNode is null)
+            return false;
+
+        return RequiredStringValuesLookGrounded(rootNode, skillContract.RequiredFields, sourceText);
+    }
+
+    private static StructuredResult NormalizeStructuredResultForSkill(StructuredResult result, string skillInstructions)
+        => NormalizeStructuredResultForSkill(result, SkillExtractionContractParser.Parse(skillInstructions));
+
+    private static StructuredResult NormalizeStructuredResultForSkill(StructuredResult result, SkillExtractionContract skillContract)
+    {
+        var rootNode = TryParseJsonObject(result.Json);
+        if (rootNode is null)
+            return result;
+
+        var changed = false;
+        var requiredArrayFields = skillContract.RequiredFields.Where(field => field.IsArray).ToList();
+        if (requiredArrayFields.Count == 1)
+        {
+            foreach (var wrapperName in new[] { "Result", "result", "items", "data" })
+            {
+                if (rootNode[wrapperName] is not JsonArray wrapperArray || rootNode[requiredArrayFields[0].Name] is not null)
+                    continue;
+
+                rootNode[requiredArrayFields[0].Name] = CloneJsonNode(wrapperArray);
+                rootNode.Remove(wrapperName);
+                changed = true;
+                break;
+            }
+        }
+
+        if (rootNode["json"] is JsonObject nestedJson
+            && skillContract.RequiredFields.Count > 0
+            && !skillContract.RequiredFields.Any(field => rootNode[field.Name] is not null)
+            && skillContract.RequiredFields.Any(field => nestedJson[field.Name] is not null))
+        {
+            result.Json = JsonSerializer.SerializeToElement(nestedJson);
             return result;
         }
 
-        return Result.Fail("Structured extraction failed after retries");
+        if (!changed)
+            return result;
+
+        result.Json = JsonSerializer.SerializeToElement(rootNode);
+        return result;
     }
+
+    private static JsonObject? TryParseJsonObject(JsonElement json)
+    {
+        if (json.ValueKind != JsonValueKind.Object)
+            return null;
+
+        try
+        {
+            return JsonNode.Parse(json.GetRawText()) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool ValidateRequiredFields(JsonObject rootNode, IEnumerable<SkillFieldContract> requiredFields)
+    {
+        foreach (var field in requiredFields)
+        {
+            var hasProperty = rootNode.TryGetPropertyValue(field.Name, out var node);
+            if (!ValidateRequiredFieldNode(hasProperty, node, field))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool ValidateRequiredFieldNode(bool hasProperty, JsonNode? node, SkillFieldContract field)
+    {
+        if (!hasProperty)
+            return false;
+
+        if (field.IsArray)
+        {
+            if (node is not JsonArray array || array.Count == 0)
+                return false;
+
+            if (!field.HasChildren)
+                return true;
+
+            return array.All(item => item is JsonObject itemObject && ValidateRequiredFields(itemObject, field.Children));
+        }
+
+        if (!field.HasChildren)
+            return true;
+
+        return node is JsonObject childObject && ValidateRequiredFields(childObject, field.Children);
+    }
+
+    private static bool RequiredStringValuesLookGrounded(
+        JsonObject rootNode,
+        IEnumerable<SkillFieldContract> requiredFields,
+        string? sourceText)
+    {
+        if (string.IsNullOrWhiteSpace(sourceText))
+            return true;
+
+        var requiredStrings = new List<string>();
+        foreach (var field in requiredFields)
+            CollectRequiredStringLeafValues(rootNode[field.Name], field, requiredStrings);
+
+        var groundedCandidates = requiredStrings
+            .Select(value => value.Trim())
+            .Where(ShouldCheckGroundingValue)
+            .Select(NormalizeGroundingText)
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (groundedCandidates.Count == 0)
+            return true;
+
+        var normalizedSource = NormalizeGroundingText(sourceText);
+        return groundedCandidates.Any(candidate => normalizedSource.Contains(candidate, StringComparison.Ordinal));
+    }
+
+    private static void CollectRequiredStringLeafValues(JsonNode? node, SkillFieldContract field, List<string> values)
+    {
+        if (node is null)
+            return;
+
+        if (field.IsArray)
+        {
+            if (node is not JsonArray array)
+                return;
+
+            foreach (var item in array)
+            {
+                if (!field.HasChildren)
+                {
+                    if (TryGetNodeStringValue(item, out var arrayValue))
+                        values.Add(arrayValue);
+
+                    continue;
+                }
+
+                if (item is not JsonObject itemObject)
+                    continue;
+
+                foreach (var child in field.Children)
+                    CollectRequiredStringLeafValues(itemObject[child.Name], child, values);
+            }
+
+            return;
+        }
+
+        if (!field.HasChildren)
+        {
+            if (TryGetNodeStringValue(node, out var value))
+                values.Add(value);
+            return;
+        }
+
+        if (node is not JsonObject childObject)
+            return;
+
+        foreach (var child in field.Children)
+            CollectRequiredStringLeafValues(childObject[child.Name], child, values);
+    }
+
+    private static bool TryGetNodeStringValue(JsonNode? node, out string value)
+    {
+        value = string.Empty;
+        if (node is not JsonValue jsonValue || !jsonValue.TryGetValue<string>(out var parsedValue))
+            return false;
+
+        value = parsedValue;
+        return !string.IsNullOrWhiteSpace(value);
+    }
+
+    private static bool ShouldCheckGroundingValue(string value)
+    {
+        var normalized = NormalizeGroundingText(value);
+        if (normalized.Length < 4)
+            return false;
+
+        return normalized is not "unknown"
+            and not "other"
+            and not "null"
+            and not "none"
+            and not "true"
+            and not "false";
+    }
+
+    private static string NormalizeGroundingText(string value)
+        => new(value
+            .Where(char.IsLetterOrDigit)
+            .Select(char.ToLowerInvariant)
+            .ToArray());
+
+    private static JsonNode? CloneJsonNode(JsonNode? node)
+        => node is null ? null : JsonNode.Parse(node.ToJsonString());
+
+    private static bool HasNestedRepeatedStructures(IEnumerable<SkillFieldContract> fields)
+        => fields.Any(field => (field.IsArray && field.HasChildren) || HasNestedRepeatedStructures(field.Children));
+
+    private static Result<StructuredResult> TryExtractStructuredFromTextPattern(
+        string cleanText,
+        string documentType,
+        SkillExtractionContract skillContract)
+    {
+        var pattern = TryCreateRowBlockPattern(skillContract);
+        if (pattern is null)
+            return Result.Fail<StructuredResult>("Skill contract does not define a row-block OCR pattern.");
+
+        var lines = cleanText
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => !string.IsNullOrWhiteSpace(line))
+            .ToList();
+
+        if (lines.Count < pattern.ValuePaths.Count + 1)
+            return Result.Fail<StructuredResult>("OCR text did not contain enough lines for contract-guided row parsing.");
+
+        var rows = new JsonArray();
+        for (var index = 0; index < lines.Count;)
+        {
+            if (LooksLikeNumericOrBlankCell(lines[index]))
+            {
+                index++;
+                continue;
+            }
+
+            if (!TryParseRowBlock(lines, index, pattern, out var rowObject, out var consumedLines))
+            {
+                index++;
+                continue;
+            }
+
+            rows.Add(rowObject);
+            index += consumedLines;
+        }
+
+        if (rows.Count == 0)
+            return Result.Fail<StructuredResult>("OCR text did not match the row-block pattern defined by the skill contract.");
+
+        var json = new JsonObject();
+        foreach (var field in skillContract.RequiredFields)
+            json[field.Name] = string.Equals(field.Name, pattern.ArrayFieldName, StringComparison.OrdinalIgnoreCase)
+                ? rows
+                : CreateMissingContractFieldNode(field);
+
+        return Result.Ok(new StructuredResult
+        {
+            Summary = BuildContractFallbackSummary(documentType, pattern.ArrayFieldName, rows.Count),
+            Tags = BuildContractFallbackTags(documentType, pattern.ArrayFieldName),
+            Json = JsonSerializer.SerializeToElement(json)
+        });
+    }
+
+    private static StructuredRowBlockPattern? TryCreateRowBlockPattern(SkillExtractionContract skillContract)
+    {
+        var requiredArrayFields = skillContract.RequiredFields.Where(field => field.IsArray && field.HasChildren).ToList();
+        if (requiredArrayFields.Count != 1)
+            return null;
+
+        var arrayField = requiredArrayFields[0];
+        var leafPaths = new List<string[]>();
+        foreach (var child in arrayField.Children)
+        {
+            if (!TryCollectLeafPaths(child, [child.Name], leafPaths))
+                return null;
+        }
+
+        if (leafPaths.Count < 2)
+            return null;
+
+        return new StructuredRowBlockPattern(arrayField.Name, leafPaths[0], leafPaths.Skip(1).ToList());
+    }
+
+    private static bool TryCollectLeafPaths(SkillFieldContract field, List<string> prefix, List<string[]> leafPaths)
+    {
+        if (field.IsArray)
+            return false;
+
+        if (!field.HasChildren)
+        {
+            leafPaths.Add(prefix.ToArray());
+            return true;
+        }
+
+        foreach (var child in field.Children)
+        {
+            if (!TryCollectLeafPaths(child, [.. prefix, child.Name], leafPaths))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryParseRowBlock(
+        IReadOnlyList<string> lines,
+        int startIndex,
+        StructuredRowBlockPattern pattern,
+        out JsonObject rowObject,
+        out int consumedLines)
+    {
+        rowObject = new JsonObject();
+        consumedLines = 0;
+
+        var label = lines[startIndex].Trim();
+        if (string.IsNullOrWhiteSpace(label) || LooksLikeNumericOrBlankCell(label))
+            return false;
+
+        SetJsonPathValue(rowObject, pattern.LabelPath, JsonValue.Create(label));
+
+        for (var valueIndex = 0; valueIndex < pattern.ValuePaths.Count; valueIndex++)
+        {
+            var lineIndex = startIndex + valueIndex + 1;
+            if (lineIndex >= lines.Count || !TryParseContractNumericValue(lines[lineIndex], out var valueNode))
+                return false;
+
+            SetJsonPathValue(rowObject, pattern.ValuePaths[valueIndex], valueNode);
+        }
+
+        consumedLines = pattern.ValuePaths.Count + 1;
+        return true;
+    }
+
+    private static bool LooksLikeNumericOrBlankCell(string value)
+        => TryParseContractNumericValue(value, out _);
+
+    private static bool TryParseContractNumericValue(string rawValue, out JsonNode? valueNode)
+    {
+        valueNode = null;
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            valueNode = JsonValue.Create(0);
+            return true;
+        }
+
+        var trimmed = rawValue.Trim();
+        if (trimmed is "φ" or "Φ" or "ø" or "Ø" or "∅" or "-" or "–" or "—")
+        {
+            valueNode = JsonValue.Create(0);
+            return true;
+        }
+
+        if (trimmed.Equals("null", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("n/a", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("na", StringComparison.OrdinalIgnoreCase))
+        {
+            valueNode = null;
+            return true;
+        }
+
+        if (!double.TryParse(trimmed.Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out var numericValue))
+            return false;
+
+        valueNode = JsonValue.Create(numericValue);
+        return true;
+    }
+
+    private static void SetJsonPathValue(JsonObject root, IReadOnlyList<string> path, JsonNode? value)
+    {
+        JsonObject current = root;
+        for (var index = 0; index < path.Count - 1; index++)
+        {
+            if (current[path[index]] is not JsonObject child)
+            {
+                child = new JsonObject();
+                current[path[index]] = child;
+            }
+
+            current = child;
+        }
+
+        current[path[^1]] = value;
+    }
+
+    private static JsonNode? CreateMissingContractFieldNode(SkillFieldContract field)
+    {
+        if (field.IsArray)
+            return new JsonArray();
+
+        if (!field.HasChildren)
+            return null;
+
+        var obj = new JsonObject();
+        foreach (var child in field.Children)
+            obj[child.Name] = CreateMissingContractFieldNode(child);
+
+        return obj;
+    }
+
+    private static string BuildContractFallbackSummary(string documentType, string arrayFieldName, int rowCount)
+        => string.IsNullOrWhiteSpace(documentType)
+            ? $"Structured OCR extraction recovered {rowCount} {HumanizeContractFieldName(arrayFieldName)} rows."
+            : $"{documentType} document with {rowCount} extracted {HumanizeContractFieldName(arrayFieldName)} rows recovered from OCR text.";
+
+    private static List<string> BuildContractFallbackTags(string documentType, string arrayFieldName)
+    {
+        var tags = new List<string>();
+        if (!string.IsNullOrWhiteSpace(documentType))
+            tags.Add(documentType.ToLowerInvariant());
+
+        tags.Add(HumanizeContractFieldName(arrayFieldName).Replace(' ', '-'));
+        tags.Add("ocr");
+        return tags.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string HumanizeContractFieldName(string fieldName)
+        => fieldName.Replace('_', ' ');
+
+    private sealed record StructuredRowBlockPattern(
+        string ArrayFieldName,
+        IReadOnlyList<string> LabelPath,
+        IReadOnlyList<string[]> ValuePaths);
 
     /// <summary>
     /// FAQ-specific structured extraction: splits text by page markers, sends each page
@@ -1678,6 +2637,18 @@ public class FileProcessingPipeline
     /// Called by FileWatcherService when pipeline returns Result.Fail (non-exception failures).
     /// </summary>
     public void MoveToFailed(string sourcePath, string? error = null) => MoveFileToFailedFolder(sourcePath, error);
+
+    internal bool ShouldMoveToFailedFolder(string? error, string? filePath)
+    {
+        if (GetWatcherOptions().KeepFilesInPlace)
+            return false;
+
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        return string.IsNullOrWhiteSpace(error)
+            || !error.StartsWith("Duplicate file:", StringComparison.Ordinal);
+    }
 
     private void MoveFileToFailedFolder(string sourcePath, string? error = null)
     {

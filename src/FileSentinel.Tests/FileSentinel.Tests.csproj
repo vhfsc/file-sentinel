@@ -30,6 +30,7 @@
     <ProjectReference Include="..\FileSentinel.Domain\FileSentinel.Domain.csproj" />
     <ProjectReference Include="..\FileSentinel.Application\FileSentinel.Application.csproj" />
     <ProjectReference Include="..\FileSentinel.Infrastructure\FileSentinel.Infrastructure.csproj" />
+    <ProjectReference Include="..\FileSentinel.Console\FileSentinel.Console.csproj" />
   </ItemGroup>
 
 </Project>

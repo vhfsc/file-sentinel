@@ -83,15 +83,24 @@ Reason:
 2. Existing loading and sanitization logic assumes frontmatter contains only `name`, `description`, `documentTypes`, and optional `version`.
 3. Expanding frontmatter would ripple through skill generation, sanitization, editing, and validation.
 
-### Recommended direction
+### Implemented direction
 
-Add a small machine-readable section inside the markdown body, for example a dedicated `File Sentinel Options` block that can later be parsed without changing the YAML contract.
+Use a small machine-readable section inside the markdown body named `File Sentinel Options`.
 
-The exact syntax is still open, but the capability should express:
+Current syntax:
 
-1. `enabled for structured extraction`,
-2. `only when source is image or image-like PDF`,
-3. optional hint that the skill is layout-sensitive or table-oriented.
+1. `structured-vision: off`
+2. `structured-vision: prefer`
+3. `structured-vision: force`
+4. optional `layout-sensitive: true|false`
+
+Current semantics:
+
+1. `off` disables the second-pass structured-vision workflow.
+2. `prefer` tries structured vision first, then falls back to the current text-based structured extraction.
+3. `force` requires the structured-vision workflow and does not silently fall back if it cannot run or returns incomplete structured output.
+
+This keeps the decision in the skill, where guided and advanced editing can expose it directly, instead of hardcoding which built-in skills are opted in.
 
 ---
 
@@ -100,7 +109,7 @@ The exact syntax is still open, but the capability should express:
 The second-pass vision extraction should run only when all of these are true:
 
 1. The file category is `Image`, or the document is explicitly treated as image-first.
-2. Classification selected a skill that opts into structured-vision mode.
+2. Classification selected a skill whose `structured-vision` mode is not `off`.
 3. The original image bytes are still available.
 4. A vision-capable model is configured.
 
@@ -109,7 +118,8 @@ Recommended behavior:
 1. Run normal OCR/text extraction first.
 2. Use extracted text for classification and fallback.
 3. After skill selection, run structured extraction from the original image using the selected skill instructions as the vision prompt context.
-4. If the structured-vision pass fails, fall back to the current text-based structured extraction path.
+4. If the mode is `prefer` and the structured-vision pass fails, fall back to the current text-based structured extraction path.
+5. If the mode is `force` and the structured-vision pass cannot run or returns incomplete structured data, fail the structured extraction step instead of silently falling back.
 
 ---
 
@@ -141,19 +151,23 @@ To keep the workflow safe and maintainable:
 
 ---
 
-## 9. Implementation Notes For Future Work
+## 9. Current Implementation Notes
 
-The cleanest future seam is likely the structured extraction stage in `FileProcessingPipeline`, not the generic `ImageContentExtractor`.
+The structured extraction seam in `FileProcessingPipeline` is now the implemented entry point for this workflow, not the generic `ImageContentExtractor`.
 
-Reason:
+Current implementation includes:
 
-1. classification must still happen before the skill is known,
-2. the decision is skill-dependent,
-3. the feature changes only the structured extraction phase, not the initial OCR phase.
+1. a parser for the skill-body `File Sentinel Options` section,
+2. an image-only structured-vision helper that uses `ILlmService.GenerateWithVisionAsync(...)`,
+3. normalization and completeness checks before a structured-vision result is accepted,
+4. fallback to the existing text-based structured extraction path only when the selected mode is `prefer`,
+5. a specialized `manual_labor_hours` path for the technical skill that detects the table grid, slices row images, and extracts both the task label and MO columns from each row image.
 
-Future implementation will likely need:
+Notes for the technical/manual-labor path:
 
-1. a small parser for the skill-body option,
-2. a structured-vision extraction helper that uses `ILlmService.GenerateWithVisionAsync(...)`,
-3. fallback wiring back to the existing text-based `ExtractStructuredAsync(...)` path,
-4. tests covering image-specific and fallback behavior.
+1. OCR task-name extraction is fallback-only now; a missed OCR pass no longer forces a return to whole-image extraction.
+2. The row-sliced path is intended to preserve blank cells and row/column alignment better than generic OCR-first extraction.
+
+Current limitation:
+
+1. The structured-vision runtime path is image-only right now. Image-like PDF support remains future work.

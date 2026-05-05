@@ -730,13 +730,19 @@ public class SettingsView : View, IRefreshable
             X = Pos.Right(listView) + 1, Y = 2,
             Width = Dim.Fill(), Height = Dim.Fill(2)
         };
+        var previewStatsLabel = new Label("")
+        {
+            X = 0,
+            Y = Pos.AnchorEnd(1),
+            Width = Dim.Fill()
+        };
         var previewView = new TextView
         {
             X = 0, Y = 0,
-            Width = Dim.Fill(), Height = Dim.Fill(),
+            Width = Dim.Fill(), Height = Dim.Fill(1),
             ReadOnly = true, WordWrap = false
         };
-        previewFrame.Add(previewView);
+        previewFrame.Add(previewView, previewStatsLabel);
 
         // Load preview when selection changes
         listView.SelectedItemChanged += (e) =>
@@ -746,13 +752,25 @@ public class SettingsView : View, IRefreshable
 
             Task.Run(async () =>
             {
-                using var scope = _services.CreateScope();
-                var registry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
-                var content = await registry.GetSkillFileContentsAsync(selectedSkill);
-                Terminal.Gui.Application.MainLoop?.Invoke(() =>
+                try
                 {
-                    previewView.Text = content ?? "(No content)";
-                });
+                    using var scope = _services.CreateScope();
+                    var registry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
+                    var content = await registry.GetSkillFileContentsAsync(selectedSkill);
+                    Terminal.Gui.Application.MainLoop?.Invoke(() =>
+                    {
+                        previewView.Text = content ?? "(No content)";
+                        previewStatsLabel.Text = SkillEditorVisionModeHelper.BuildTokenUsageText(content);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Terminal.Gui.Application.MainLoop?.Invoke(() =>
+                    {
+                        previewView.Text = $"Failed to load skill preview: {ex.Message}";
+                        previewStatsLabel.Text = SkillEditorVisionModeHelper.BuildTokenUsageText(null);
+                    });
+                }
             });
         };
 
@@ -798,6 +816,11 @@ public class SettingsView : View, IRefreshable
 
     private void ShowGuidedSkillEditorFromSettings(string skillName)
     {
+        if (!TryLoadSkillContentForEditor(skillName, out var currentSkillContent))
+            return;
+
+        var initialMode = SkillInstructionOptionsParser.ParseOptionsFromSkillFile(currentSkillContent).StructuredVisionMode;
+
         var dialog = new Dialog($"Guided Skill Editor — {skillName}")
         {
             Width = Dim.Fill(4),
@@ -809,26 +832,66 @@ public class SettingsView : View, IRefreshable
             "Examples:\n" +
             "  • \"Add a service_type field for electricity, water, gas\"\n" +
             "  • \"Extract the contract end date and renewal terms\"\n" +
-            "  • \"Organize files by provider name and year\"")
+            "  • \"Organize files by provider name and year\"\n" +
+            "  • \"Set structured vision mode to off/prefer/force for table-like images\"")
         {
             X = 1, Y = 0
         };
 
-        var inputLabel = new Label("Your request:") { X = 1, Y = 5 };
+        var modeLabel = new Label("Structured vision mode:") { X = 1, Y = 6 };
+        var modeRadio = SkillEditorVisionModeHelper.CreateSelector(initialMode);
+        modeRadio.X = 26;
+        modeRadio.Y = 6;
+
+        var modeHelpLabel = new Label("Off = disable | Prefer = try vision then fallback | Force = require vision path")
+        {
+            X = 1,
+            Y = 9,
+            Width = Dim.Fill(1)
+        };
+
+        var inputLabel = new Label("Your request:") { X = 1, Y = 11 };
         var inputView = new TextView
         {
-            X = 1, Y = 6,
+            X = 1, Y = 12,
             Width = Dim.Fill(1), Height = 4,
             Text = ""
         };
 
-        var previewLabel = new Label("Preview of changes:") { X = 1, Y = 11 };
+        var previewLabel = new Label("") { X = 1, Y = 17, Width = Dim.Fill(1) };
         var previewView = new TextView
         {
-            X = 1, Y = 12,
+            X = 1, Y = 18,
             Width = Dim.Fill(1), Height = Dim.Fill(2),
             Text = "(Click 'Generate' to preview changes)",
             ReadOnly = true, WordWrap = false
+        };
+
+        void UpdatePreviewLabel(string? previewText)
+        {
+            var textForEstimate = string.IsNullOrWhiteSpace(previewText)
+                || previewText.StartsWith("(Click", StringComparison.Ordinal)
+                || previewText.StartsWith("Generating", StringComparison.Ordinal)
+                || previewText.StartsWith("Error:", StringComparison.Ordinal)
+                    ? currentSkillContent
+                    : previewText;
+
+            previewLabel.Text = $"Preview of changes — {SkillEditorVisionModeHelper.BuildTokenUsageText(textForEstimate)}";
+        }
+
+        UpdatePreviewLabel(currentSkillContent);
+
+        modeRadio.SelectedItemChanged += _ =>
+        {
+            var previewText = previewView.Text?.ToString()?.Trim();
+            if (string.IsNullOrWhiteSpace(previewText)
+                || previewText.StartsWith("(Click", StringComparison.Ordinal)
+                || previewText.StartsWith("Generating", StringComparison.Ordinal)
+                || previewText.StartsWith("Error:", StringComparison.Ordinal))
+                return;
+
+            previewView.Text = SkillEditorVisionModeHelper.ApplyModeToSkillContent(previewText, modeRadio);
+            UpdatePreviewLabel(previewView.Text?.ToString());
         };
 
         var generateBtn = new Button("Generate Changes");
@@ -842,6 +905,7 @@ public class SettingsView : View, IRefreshable
             }
 
             previewView.Text = "Generating...";
+            UpdatePreviewLabel(currentSkillContent);
             Task.Run(async () =>
             {
                 try
@@ -864,13 +928,17 @@ public class SettingsView : View, IRefreshable
                         "# Skill Title\n\n" +
                         "All instructions, required fields, optional fields, extraction rules, output format, and examples go here in Markdown.\n\n" +
                         "CRITICAL RULES:\n" +
-                        "1. The YAML frontmatter (between the --- markers) must contain ONLY: name, description, documentTypes. Nothing else.\n" +
+                        "1. The YAML frontmatter (between the --- markers) must contain ONLY: name, description, documentTypes, and optional version. Nothing else.\n" +
                         "2. Do NOT add any other YAML keys to the frontmatter (no required, optional, extractionRules, outputFormat, examples, organizationHints, etc.).\n" +
                         "3. All extraction rules, field definitions, output format specs, and examples belong in the Markdown body after the closing ---.\n" +
-                        "4. 'name' must be a lowercase slug with hyphens (e.g. 'invoice-processor', 'declaration-processor').\n" +
-                        "5. 'documentTypes' must be a YAML list of double-quoted strings.\n" +
-                        "6. Preserve the existing skill name and document types unless the user explicitly asks to change them.\n" +
-                        "7. Respond with ONLY the raw skill file content. No explanations, no markdown code fences, no <think> blocks.";
+                        "4. If the user wants to control the image structured-vision workflow, add or update a Markdown section named '## File Sentinel Options' in the BODY, not the YAML.\n" +
+                        "   Inside it, use '- structured-vision: off', '- structured-vision: prefer', or '- structured-vision: force'.\n" +
+                        "   'prefer' means try vision first then fall back to text; 'force' means require the vision workflow; 'off' disables it.\n" +
+                        "   Keep any such options in the body only.\n" +
+                        "5. 'name' must be a lowercase slug with hyphens (e.g. 'invoice-processor', 'declaration-processor').\n" +
+                        "6. 'documentTypes' must be a YAML list of double-quoted strings.\n" +
+                        "7. Preserve the existing skill name and document types unless the user explicitly asks to change them.\n" +
+                        "8. Respond with ONLY the raw skill file content. No explanations, no markdown code fences, no <think> blocks.";
 
                     var userPrompt = $"Current skill '{skillName}':\n```\n{currentSkill}\n```\n\nUser request: {request}";
                     var result = await llm.GenerateAsync(systemPrompt, userPrompt, 0.3f);
@@ -891,17 +959,26 @@ public class SettingsView : View, IRefreshable
                                 var lf = updated.LastIndexOf("```");
                                 if (fn >= 0 && lf > fn) updated = updated[(fn + 1)..lf].Trim();
                             }
+                            updated = SkillEditorVisionModeHelper.ApplyModeToSkillContent(updated, modeRadio);
+                            updated = SkillFileFrontmatterSanitizer.Sanitize(updated);
                             previewView.Text = updated;
                             previewView.ReadOnly = false;
+                            UpdatePreviewLabel(updated);
                         }
                         else
+                        {
                             previewView.Text = $"Error: {result.Errors.First().Message}";
+                            UpdatePreviewLabel(currentSkillContent);
+                        }
                     });
                 }
                 catch (Exception ex)
                 {
                     Terminal.Gui.Application.MainLoop?.Invoke(() =>
-                        previewView.Text = $"Error: {ex.Message}");
+                    {
+                        previewView.Text = $"Error: {ex.Message}";
+                        UpdatePreviewLabel(currentSkillContent);
+                    });
                 }
             });
         };
@@ -915,13 +992,13 @@ public class SettingsView : View, IRefreshable
                 MessageBox.ErrorQuery("Error", "Generate changes first.", "OK");
                 return;
             }
-            SaveSkillContent(skillName, content);
+            SaveSkillContent(skillName, SkillEditorVisionModeHelper.ApplyModeToSkillContent(content, modeRadio));
         };
 
         var cancelBtn = new Button("Cancel");
         cancelBtn.Clicked += () => Terminal.Gui.Application.RequestStop();
 
-        dialog.Add(helpLabel, inputLabel, inputView, previewLabel, previewView);
+        dialog.Add(helpLabel, modeLabel, modeRadio, modeHelpLabel, inputLabel, inputView, previewLabel, previewView);
         dialog.AddButton(generateBtn);
         dialog.AddButton(saveBtn);
         dialog.AddButton(cancelBtn);
@@ -933,41 +1010,106 @@ public class SettingsView : View, IRefreshable
     {
         Task.Run(async () =>
         {
+            try
+            {
+                using var scope = _services.CreateScope();
+                var registry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
+                var content = await registry.GetSkillFileContentsAsync(skillName) ?? "(empty skill)";
+
+                Terminal.Gui.Application.MainLoop?.Invoke(() =>
+                {
+                    var initialMode = SkillInstructionOptionsParser.ParseOptionsFromSkillFile(content).StructuredVisionMode;
+
+                    var dialog = new Dialog($"Edit Skill: {skillName}")
+                    {
+                        Width = Dim.Fill(4), Height = Dim.Fill(4)
+                    };
+
+                    var modeLabel = new Label("Structured vision mode:") { X = 1, Y = 0 };
+                    var modeRadio = SkillEditorVisionModeHelper.CreateSelector(initialMode);
+                    modeRadio.X = 26;
+                    modeRadio.Y = 0;
+
+                    var budgetLabel = new Label(SkillEditorVisionModeHelper.BuildTokenUsageText(content))
+                    {
+                        X = 1,
+                        Y = 2,
+                        Width = Dim.Fill(1)
+                    };
+
+                    var editor = new TextView
+                    {
+                        X = 0, Y = 4,
+                        Width = Dim.Fill(), Height = Dim.Fill(2),
+                        Text = content, WordWrap = false
+                    };
+
+                    modeRadio.SelectedItemChanged += _ =>
+                    {
+                        var currentText = editor.Text?.ToString();
+                        if (string.IsNullOrWhiteSpace(currentText))
+                            return;
+
+                        editor.Text = SkillEditorVisionModeHelper.ApplyModeToSkillContent(currentText, modeRadio);
+                        budgetLabel.Text = SkillEditorVisionModeHelper.BuildTokenUsageText(editor.Text?.ToString());
+                    };
+
+                    editor.TextChanged += () =>
+                        budgetLabel.Text = SkillEditorVisionModeHelper.BuildTokenUsageText(editor.Text?.ToString());
+
+                    var saveBtn = new Button("Save Skill");
+                    saveBtn.Clicked += () =>
+                    {
+                        var newContent = editor.Text?.ToString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(newContent))
+                            SaveSkillContent(skillName, SkillEditorVisionModeHelper.ApplyModeToSkillContent(newContent, modeRadio));
+                    };
+
+                    var cancelBtn = new Button("Cancel");
+                    cancelBtn.Clicked += () => Terminal.Gui.Application.RequestStop();
+
+                    dialog.Add(modeLabel, modeRadio, budgetLabel, editor);
+                    dialog.AddButton(saveBtn);
+                    dialog.AddButton(cancelBtn);
+                    Terminal.Gui.Application.Run(dialog);
+                });
+            }
+            catch (Exception ex)
+            {
+                ShowSkillOperationError("load", skillName, ex.Message);
+            }
+        });
+    }
+
+    private bool TryLoadSkillContentForEditor(string skillName, out string content)
+    {
+        try
+        {
             using var scope = _services.CreateScope();
             var registry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
-            var content = await registry.GetSkillFileContentsAsync(skillName) ?? "(empty skill)";
+            content = registry.GetSkillFileContentsAsync(skillName).GetAwaiter().GetResult() ?? string.Empty;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            content = string.Empty;
+            ShowSkillOperationError("load", skillName, ex.Message);
+            return false;
+        }
+    }
 
-            Terminal.Gui.Application.MainLoop?.Invoke(() =>
-            {
-                var dialog = new Dialog($"Edit Skill: {skillName}")
-                {
-                    Width = Dim.Fill(4), Height = Dim.Fill(4)
-                };
+    private void ShowSkillOperationError(string action, string skillName, string message)
+    {
+        void ShowDialog()
+            => MessageBox.ErrorQuery("Error", $"Failed to {action} skill '{skillName}': {message}", "OK");
 
-                var editor = new TextView
-                {
-                    X = 0, Y = 0,
-                    Width = Dim.Fill(), Height = Dim.Fill(2),
-                    Text = content, WordWrap = false
-                };
+        if (Terminal.Gui.Application.MainLoop is not null)
+        {
+            Terminal.Gui.Application.MainLoop.Invoke(ShowDialog);
+            return;
+        }
 
-                var saveBtn = new Button("Save Skill");
-                saveBtn.Clicked += () =>
-                {
-                    var newContent = editor.Text?.ToString()?.Trim();
-                    if (!string.IsNullOrWhiteSpace(newContent))
-                        SaveSkillContent(skillName, newContent);
-                };
-
-                var cancelBtn = new Button("Cancel");
-                cancelBtn.Clicked += () => Terminal.Gui.Application.RequestStop();
-
-                dialog.Add(editor);
-                dialog.AddButton(saveBtn);
-                dialog.AddButton(cancelBtn);
-                Terminal.Gui.Application.Run(dialog);
-            });
-        });
+        ShowDialog();
     }
 
     private void SaveSkillContent(string skillName, string content)
@@ -978,7 +1120,7 @@ public class SettingsView : View, IRefreshable
             {
                 using var scope = _services.CreateScope();
                 var registry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
-                await registry.SaveSkillAsync($"{skillName}.md", content);
+                await registry.SaveSkillAsync($"{skillName}.md", SkillFileFrontmatterSanitizer.Sanitize(content));
 
                 Terminal.Gui.Application.MainLoop?.Invoke(() =>
                 {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Globalization;
 using FluentResults;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -114,29 +115,7 @@ public class MeaiLlmService : ILlmService
         {
             var text = result.Value.Trim();
 
-            // Strip <think>...</think> blocks (qwen3 thinking mode)
-            text = Regex.Replace(text, @"<think>[\s\S]*?</think>", "", RegexOptions.IgnoreCase).Trim();
-
-            // Strip markdown code fences if present
-            if (text.StartsWith("```")) 
-            {
-                var firstNewline = text.IndexOf('\n');
-                var lastFence = text.LastIndexOf("```");
-                if (firstNewline >= 0 && lastFence > firstNewline)
-                    text = text[(firstNewline + 1)..lastFence].Trim();
-            }
-
-            // If text still doesn't start with { or [, try to find JSON in the response
-            if (!text.StartsWith('{') && !text.StartsWith('['))
-            {
-                var jsonStart = text.IndexOf('{');
-                if (jsonStart >= 0)
-                {
-                    var jsonEnd = text.LastIndexOf('}');
-                    if (jsonEnd > jsonStart)
-                        text = text[jsonStart..(jsonEnd + 1)];
-                }
-            }
+            text = SanitizeJsonResponse(text);
 
             _logger.LogDebug("Parsing JSON response: {Text}", text.Length > 500 ? text[..500] : text);
 
@@ -151,6 +130,106 @@ public class MeaiLlmService : ILlmService
             _logger.LogWarning(ex, "Failed to parse JSON from LLM response: {Text}", result.Value);
             return Result.Fail<T>($"JSON parse error: {ex.Message}");
         }
+    }
+
+    private static string SanitizeJsonResponse(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return text;
+
+        // Strip <think>...</think> blocks (qwen3 thinking mode)
+        text = Regex.Replace(text, @"<think>[\s\S]*?</think>", "", RegexOptions.IgnoreCase).Trim();
+
+        // Strip markdown code fences if present
+        if (text.StartsWith("```", StringComparison.Ordinal))
+        {
+            var firstNewline = text.IndexOf('\n');
+            var lastFence = text.LastIndexOf("```", StringComparison.Ordinal);
+            if (firstNewline >= 0 && lastFence > firstNewline)
+                text = text[(firstNewline + 1)..lastFence].Trim();
+        }
+
+        return TryExtractFirstBalancedJson(text, out var extracted)
+            ? extracted
+            : text;
+    }
+
+    private static bool TryExtractFirstBalancedJson(string text, out string extracted)
+    {
+        extracted = string.Empty;
+
+        for (var startIndex = 0; startIndex < text.Length; startIndex++)
+        {
+            var startChar = text[startIndex];
+            if (startChar is not ('{' or '['))
+                continue;
+
+            if (!TryExtractBalancedJson(text, startIndex, out extracted))
+                continue;
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryExtractBalancedJson(string text, int startIndex, out string extracted)
+    {
+        extracted = string.Empty;
+        var opening = text[startIndex];
+        var closing = opening == '{' ? '}' : ']';
+        var depth = 0;
+        var inString = false;
+        var escapeNext = false;
+
+        for (var index = startIndex; index < text.Length; index++)
+        {
+            var current = text[index];
+
+            if (inString)
+            {
+                if (escapeNext)
+                {
+                    escapeNext = false;
+                    continue;
+                }
+
+                if (current == '\\')
+                {
+                    escapeNext = true;
+                    continue;
+                }
+
+                if (current == '"')
+                    inString = false;
+
+                continue;
+            }
+
+            if (current == '"')
+            {
+                inString = true;
+                continue;
+            }
+
+            if (current == opening)
+            {
+                depth++;
+                continue;
+            }
+
+            if (current != closing)
+                continue;
+
+            depth--;
+            if (depth != 0)
+                continue;
+
+            extracted = text[startIndex..(index + 1)].Trim();
+            return true;
+        }
+
+        return false;
     }
 
     public async Task<Result<string>> GenerateWithVisionAsync(
@@ -373,6 +452,59 @@ public class MeaiLlmService : ILlmService
             }
         }
 
-        return sb.ToString().TrimEnd();
+        return CollapseRepeatedNumericTokenRuns(sb.ToString().TrimEnd());
+    }
+
+    private static string CollapseRepeatedNumericTokenRuns(string text, int tokenRunThreshold = 12, int preservedTokenCount = 6)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return text;
+
+        var lines = text.Split('\n');
+        for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
+        {
+            var line = lines[lineIndex];
+            var tokens = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length <= tokenRunThreshold)
+                continue;
+
+            var collapsedTokens = new List<string>(tokens.Length);
+            var changed = false;
+
+            for (var tokenIndex = 0; tokenIndex < tokens.Length;)
+            {
+                var token = tokens[tokenIndex];
+                var runLength = 1;
+                while (tokenIndex + runLength < tokens.Length && string.Equals(tokens[tokenIndex + runLength], token, StringComparison.Ordinal))
+                    runLength++;
+
+                if (runLength > tokenRunThreshold && IsRepeatedNumericToken(token))
+                {
+                    changed = true;
+                    for (var preserved = 0; preserved < preservedTokenCount; preserved++)
+                        collapsedTokens.Add(token);
+
+                    collapsedTokens.Add("[... repetitive token truncated ...]");
+                    tokenIndex += runLength;
+                    continue;
+                }
+
+                for (var copy = 0; copy < runLength; copy++)
+                    collapsedTokens.Add(token);
+
+                tokenIndex += runLength;
+            }
+
+            if (changed)
+                lines[lineIndex] = string.Join(' ', collapsedTokens);
+        }
+
+        return string.Join('\n', lines);
+    }
+
+    private static bool IsRepeatedNumericToken(string token)
+    {
+        var trimmed = token.Trim().TrimEnd(',', ';', '.');
+        return double.TryParse(trimmed, NumberStyles.Any, CultureInfo.InvariantCulture, out _);
     }
 }

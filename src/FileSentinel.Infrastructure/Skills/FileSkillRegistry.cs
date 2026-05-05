@@ -25,10 +25,71 @@ public class FileSkillRegistry : ISkillRegistry
         var configuredDir = string.IsNullOrWhiteSpace(options.Value.SkillsDirectory)
             ? "./skills"
             : options.Value.SkillsDirectory;
-        _skillsDir = AppPathResolver.ResolveFromAppBase(configuredDir);
+        _skillsDir = ResolveSkillsDirectory(configuredDir);
 
         _logger.LogInformation("Resolved skills directory to {Dir}", _skillsDir);
         LoadSkills();
+    }
+
+    internal static string ResolveSkillsDirectory(string configuredDir, string? appBaseDirectory = null)
+    {
+        var effectiveBaseDirectory = string.IsNullOrWhiteSpace(appBaseDirectory)
+            ? AppContext.BaseDirectory
+            : appBaseDirectory;
+
+        var resolvedDir = ResolveRelativeToBase(effectiveBaseDirectory, configuredDir);
+        if (Path.IsPathRooted(configuredDir) || !LooksLikeSkillsPath(configuredDir))
+            return resolvedDir;
+
+        var current = new DirectoryInfo(Path.GetFullPath(effectiveBaseDirectory));
+        while (current is not null)
+        {
+            var candidate = Path.GetFullPath(Path.Combine(current.FullName, configuredDir));
+            if (Directory.Exists(candidate)
+                && Directory.EnumerateFiles(candidate, "*.md").Any()
+                && !candidate.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                && !candidate.Contains($"{Path.AltDirectorySeparatorChar}bin{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            {
+                return candidate;
+            }
+
+            current = current.Parent;
+        }
+
+        return resolvedDir;
+    }
+
+    private static bool LooksLikeSkillsPath(string configuredDir)
+    {
+        var normalized = configuredDir.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+            .Trim();
+        return normalized.Equals("skills", StringComparison.OrdinalIgnoreCase)
+            || normalized.Equals($".{Path.DirectorySeparatorChar}skills", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith($"{Path.DirectorySeparatorChar}skills", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith($"{Path.DirectorySeparatorChar}skills{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveRelativeToBase(string appBaseDirectory, string configuredPath)
+    {
+        if (string.IsNullOrWhiteSpace(configuredPath))
+            return Path.GetFullPath(appBaseDirectory);
+
+        var path = configuredPath.Trim();
+        if (!Path.IsPathRooted(path))
+            return Path.GetFullPath(Path.Combine(appBaseDirectory, path));
+
+        if (OperatingSystem.IsWindows())
+        {
+            var root = Path.GetPathRoot(path);
+            if (string.Equals(root, Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                || string.Equals(root, Path.AltDirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+            {
+                var relativePath = path.TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                return Path.GetFullPath(Path.Combine(appBaseDirectory, relativePath));
+            }
+        }
+
+        return Path.GetFullPath(path);
     }
 
     public string? GetSkillNameForDocumentType(string documentType)

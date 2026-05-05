@@ -8,6 +8,7 @@ using Microsoft.Extensions.Options;
 using FileSentinel.Application.Configuration;
 using FileSentinel.Application.Interfaces;
 using FileSentinel.Application.Processing;
+using FileSentinel.Application.Queries;
 using FileSentinel.Application.Features.FileProcessing.Commands;
 using FileSentinel.Infrastructure;
 using FileSentinel.Infrastructure.Skills;
@@ -116,13 +117,29 @@ public class FileWatcherService : BackgroundService
             ? SearchOption.AllDirectories
             : SearchOption.TopDirectoryOnly;
 
+        var trackedFiles = LoadTrackedFileIndex();
+        var enqueuedCount = 0;
+        var skippedCount = 0;
+
         foreach (var file in Directory.EnumerateFiles(folder, "*", searchOption))
         {
-            if (!ShouldIgnore(file, options))
-                _pending.Enqueue(file);
+            if (ShouldIgnore(file, options))
+                continue;
+
+            if (ShouldSkipTrackedFileOnStartup(file, trackedFiles))
+            {
+                skippedCount++;
+                continue;
+            }
+
+            _pending.Enqueue(file);
+            enqueuedCount++;
         }
 
-        _logger.LogInformation("Enqueued {Count} existing files for processing", _pending.Count);
+        _logger.LogInformation(
+            "Startup scan complete: enqueued {Enqueued} files, skipped {Skipped} unchanged tracked files",
+            enqueuedCount,
+            skippedCount);
     }
 
     public void StopWatching()
@@ -143,14 +160,23 @@ public class FileWatcherService : BackgroundService
     /// <summary>
     /// Force reprocess a file — removes old DB record and vector data, then reprocesses.
     /// </summary>
-    public void EnqueueForReprocessing(string filePath)
+    public void EnqueueForReprocessing(string filePath, string? preferredDocumentType = null)
     {
         lock (_forceReprocess)
+        {
             _forceReprocess.Add(filePath);
+
+            if (string.IsNullOrWhiteSpace(preferredDocumentType))
+                _preferredReprocessTypes.Remove(filePath);
+            else
+                _preferredReprocessTypes[filePath] = preferredDocumentType.Trim();
+        }
+
         _pending.EnqueueForce(filePath);
     }
 
     private readonly HashSet<string> _forceReprocess = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _preferredReprocessTypes = new(StringComparer.OrdinalIgnoreCase);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -220,15 +246,25 @@ public class FileWatcherService : BackgroundService
         _logger.LogInformation("Processing file: {File}", filePath);
 
         var forceReprocess = false;
+        string? preferredDocumentType = null;
         lock (_forceReprocess)
+        {
             forceReprocess = _forceReprocess.Remove(filePath);
+            _preferredReprocessTypes.TryGetValue(filePath, out preferredDocumentType);
+            _preferredReprocessTypes.Remove(filePath);
+        }
 
         using var scope = _scopeFactory.CreateScope();
         var bus = scope.ServiceProvider.GetRequiredService<Wolverine.IMessageBus>();
 
         try
         {
-            await bus.PublishAsync(new FileDetectedEvent(filePath, Path.GetFileName(filePath), DateTime.UtcNow, forceReprocess));
+            await bus.PublishAsync(new FileDetectedEvent(
+                filePath,
+                Path.GetFileName(filePath),
+                DateTime.UtcNow,
+                forceReprocess,
+                preferredDocumentType));
         }
         catch
         {
@@ -265,6 +301,48 @@ public class FileWatcherService : BackgroundService
     private WatcherOptions LoadConfiguredWatcherOptions()
         => AppSettingsFile.ReadSection<WatcherOptions>(WatcherOptions.Section)
            ?? WatcherRuntimeState.Clone(_optionsMonitor.CurrentValue);
+
+    private Dictionary<string, TrackedFileSnapshot> LoadTrackedFileIndex()
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<IProcessedFileRepository>();
+            var trackedFiles = repo.GetTrackedFileSnapshotsAsync().GetAwaiter().GetResult();
+
+            return trackedFiles
+                .Where(file => !string.IsNullOrWhiteSpace(file.OriginalFilePath))
+                .GroupBy(file => file.OriginalFilePath, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group
+                        .OrderByDescending(file => file.ProcessedAt ?? DateTime.MinValue)
+                        .First(),
+                    StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to load tracked file index for startup scan; falling back to full scan");
+            return new Dictionary<string, TrackedFileSnapshot>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static bool ShouldSkipTrackedFileOnStartup(
+        string filePath,
+        IReadOnlyDictionary<string, TrackedFileSnapshot> trackedFiles)
+    {
+        if (!trackedFiles.TryGetValue(filePath, out var trackedFile))
+            return false;
+
+        if (!trackedFile.ProcessedAt.HasValue)
+            return false;
+
+        var info = new FileInfo(filePath);
+        if (!info.Exists || info.Length != trackedFile.FileSizeBytes)
+            return false;
+
+        return info.LastWriteTimeUtc <= trackedFile.ProcessedAt.Value.ToUniversalTime();
+    }
 
     private string GetProcessedFolder(WatcherOptions options)
     {

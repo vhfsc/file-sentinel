@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace FileSentinel.Infrastructure;
 
@@ -8,7 +9,8 @@ public static class AppSettingsFile
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
-        WriteIndented = true
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
     };
 
     public static string GetPath() => AppPathResolver.ResolveFromAppBase("./appsettings.json");
@@ -17,7 +19,7 @@ public static class AppSettingsFile
     {
         var root = ReadRoot();
         var section = root[sectionName];
-        return section is null ? null : section.Deserialize<T>(JsonOptions);
+        return section is null ? null : JsonSerializer.Deserialize<T>(section.ToJsonString(), JsonOptions);
     }
 
     public static void WriteSections(params (string SectionName, object Value)[] sections)

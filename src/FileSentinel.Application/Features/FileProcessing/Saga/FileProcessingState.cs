@@ -9,6 +9,7 @@ public class FileProcessingState
     public string FileName { get; set; } = "";
     public string FileHash { get; set; } = "";
     public bool ForceReprocess { get; set; }
+    public string? PreferredDocumentType { get; set; }
     public FileCategory FileCategory { get; set; }
     public string MimeType { get; set; } = "";
     public string ExtractedText { get; set; } = "";

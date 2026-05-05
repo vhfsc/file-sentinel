@@ -87,6 +87,7 @@ public class FileProcessingSagaTests
 
         failureEvent.Step.Should().Be("StructuredExtraction");
         failureEvent.Error.Should().Contain("timed out or was cancelled");
+        failureEvent.MoveToFailedFolder.Should().BeFalse();
 
         var sagaState = await harness.LoadSagaAsync(sagaId);
         sagaState.Status.Should().Be(ProcessingStatus.Failed);

@@ -12,6 +12,7 @@ public class FileProcessingSaga : Wolverine.Saga
     public string FileName { get; set; } = "";
     public string FileHash { get; set; } = "";
     public bool ForceReprocess { get; set; }
+    public string? PreferredDocumentType { get; set; }
     public FileCategory FileCategory { get; set; }
     public string MimeType { get; set; } = "";
     public string ExtractedText { get; set; } = "";
@@ -42,6 +43,7 @@ public class FileProcessingSaga : Wolverine.Saga
             FilePath = @event.FilePath,
             FileName = @event.FileName,
             ForceReprocess = @event.ForceReprocess,
+            PreferredDocumentType = @event.PreferredDocumentType,
             DetectedAt = @event.DetectedAt,
             StartedAt = DateTime.UtcNow,
             Status = ProcessingStatus.Detected
@@ -49,7 +51,7 @@ public class FileProcessingSaga : Wolverine.Saga
 
         logger.LogInformation("Starting file processing saga {SagaId} for {File}", state.Id, state.FileName);
 
-        return (state, new DetectFileTypeCommand(state.Id, @event.FilePath, @event.ForceReprocess));
+        return (state, new DetectFileTypeCommand(state.Id, @event.FilePath, @event.ForceReprocess, @event.PreferredDocumentType));
     }
 
     public ExtractFileContentCommand Handle(FileTypeIdentifiedEvent @event, ILogger<FileProcessingSaga> logger)
@@ -158,6 +160,7 @@ public class FileProcessingSaga : Wolverine.Saga
             FileName = FileName,
             FileHash = FileHash,
             ForceReprocess = ForceReprocess,
+            PreferredDocumentType = PreferredDocumentType,
             FileCategory = FileCategory,
             MimeType = MimeType,
             ExtractedText = ExtractedText,
@@ -185,6 +188,7 @@ public class FileProcessingSaga : Wolverine.Saga
         FileName = state.FileName;
         FileHash = state.FileHash;
         ForceReprocess = state.ForceReprocess;
+        PreferredDocumentType = state.PreferredDocumentType;
         FileCategory = state.FileCategory;
         MimeType = state.MimeType;
         ExtractedText = state.ExtractedText;

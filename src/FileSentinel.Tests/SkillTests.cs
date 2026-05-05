@@ -4,6 +4,7 @@ using NSubstitute;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using FileSentinel.Application.Features.FileProcessing.Commands;
 using FileSentinel.Application.Configuration;
 using FileSentinel.Application.Interfaces;
 using FileSentinel.Application.Processing;
@@ -12,6 +13,7 @@ using FileSentinel.Domain;
 using FileSentinel.Infrastructure.Processing;
 using FileSentinel.Infrastructure.Rag;
 using FileSentinel.Infrastructure.Skills;
+using FileSentinel.Infrastructure.Webhooks;
 
 namespace FileSentinel.Tests;
 
@@ -113,6 +115,34 @@ public class SkillRegistryTests
             registry.GetSkillNameForDocumentType("Bill").Should().Be("bill-processor");
             registry.GetSkillNameForDocumentType("bill").Should().Be("bill-processor");
             registry.GetSkillNameForDocumentType("BILL").Should().Be("bill-processor");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void ResolveCanonicalDocumentType_TokenizedAlias_ReturnsExistingType()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"skills_test_{Guid.NewGuid()}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "technical-processor.md"), """
+                ---
+                name: technical-processor
+                documentTypes:
+                  - Technical
+                ---
+                # Technical Processor
+                """);
+
+            var registry = CreateRegistry(tempDir);
+
+            SkillDocumentTypeResolver.ResolveCanonicalDocumentType(registry, "Technical document")
+                .Should().Be("Technical");
         }
         finally
         {
@@ -602,6 +632,186 @@ public class SkillFrontmatterSanitizationTests
             "SanitizeSkillFrontmatter",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
         return (string)method!.Invoke(null, [content])!;
+    }
+}
+
+public class LearningServiceSkillGuardTests
+{
+    [Fact]
+    public async Task AutoCreateSkillFromExtractionAsync_AliasOfExistingType_SkipsCreation()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"skills_auto_{Guid.NewGuid()}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "technical-processor.md"), """
+                ---
+                name: technical-processor
+                description: Technical docs
+                documentTypes:
+                  - Technical
+                ---
+
+                # Technical Processor
+                """);
+
+            var registry = new FileSkillRegistry(
+                Options.Create(new ProcessingOptions { SkillsDirectory = tempDir }),
+                NullLogger<FileSkillRegistry>.Instance);
+            var repository = Substitute.For<IProcessedFileRepository>();
+            var llm = Substitute.For<ILlmService>();
+            var learning = new LearningService(repository, registry, llm, NullLogger<LearningService>.Instance);
+
+            var processedFile = new ProcessedFile
+            {
+                OriginalFileName = "tech.png",
+                OriginalFilePath = Path.Combine(tempDir, "tech.png"),
+                FileCategory = FileCategory.Image,
+                DocumentType = "Technical document",
+                Summary = "Technical work report",
+                StructuredDataJson = "{\"project_number\":\"2025/085\"}",
+                Tags = [new FileTag { Name = "technical" }]
+            };
+
+            var created = await learning.AutoCreateSkillFromExtractionAsync(processedFile);
+
+            created.Should().BeFalse();
+            llm.ReceivedCalls().Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+}
+
+public class FileStoredSideEffectHandlerTests
+{
+    [Fact]
+    public async Task Handle_AliasOfExistingType_UsesCanonicalSkillAndSkipsAutoCreate()
+    {
+        var processedFile = new ProcessedFile
+        {
+            Id = Guid.NewGuid(),
+            OriginalFileName = "tech.png",
+            OriginalFilePath = "C:\\temp\\tech.png",
+            DocumentType = "Technical document",
+            FileCategory = FileCategory.Image,
+            StructuredDataJson = "{\"project_number\":\"2025/085\"}"
+        };
+
+        var repository = Substitute.For<IProcessedFileRepository>();
+        repository.GetByIdAsync(processedFile.Id, Arg.Any<CancellationToken>())
+            .Returns(processedFile);
+
+        var learningService = Substitute.For<ILearningService>();
+        var skillRegistry = Substitute.For<ISkillRegistry>();
+        skillRegistry.GetAllSkillNames().Returns(["technical-processor"]);
+        skillRegistry.GetSkillInfo("technical-processor").Returns(("Technical docs", new[] { "Technical" }));
+        skillRegistry.GetSkillNameForDocumentType("Technical").Returns("technical-processor");
+        skillRegistry.GetSkillNameForDocumentType("Technical document").Returns((string?)null);
+
+        var webhookService = new WebhookService(
+            Options.Create(new WebhookOptions()),
+            NullLogger<WebhookService>.Instance);
+
+        var handler = new FileStoredSideEffectHandler(
+            repository,
+            webhookService,
+            learningService,
+            skillRegistry,
+            NullLogger<FileStoredSideEffectHandler>.Instance);
+
+        await handler.Handle(
+            new FileStoredEvent(Guid.NewGuid(), processedFile.Id, processedFile.OriginalFilePath),
+            CancellationToken.None);
+
+        await learningService.Received(1).LearnFromSuccessfulProcessingAsync(
+            "Technical",
+            processedFile.StructuredDataJson,
+            Arg.Any<CancellationToken>());
+        await learningService.DidNotReceive().AutoCreateSkillFromExtractionAsync(
+            Arg.Any<ProcessedFile>(),
+            Arg.Any<CancellationToken>());
+    }
+}
+
+public class LearningServiceCanonicalTypeTests
+{
+    [Fact]
+    public async Task LearnFromSuccessfulProcessingAsync_AliasType_UsesCanonicalSkillLookup()
+    {
+        var repository = Substitute.For<IProcessedFileRepository>();
+        var skillRegistry = Substitute.For<ISkillRegistry>();
+        var llm = Substitute.For<ILlmService>();
+        var logger = NullLogger<LearningService>.Instance;
+
+        skillRegistry.GetAllSkillNames().Returns(["technical-processor"]);
+        skillRegistry.GetSkillInfo("technical-processor").Returns(("Technical docs", new[] { "Technical" }));
+        skillRegistry.GetSkillNameForDocumentType("Technical document").Returns((string?)null);
+        skillRegistry.GetSkillNameForDocumentType("Technical").Returns("technical-processor");
+        skillRegistry.GetSkillInstructionsAsync("technical-processor", Arg.Any<CancellationToken>())
+            .Returns("# Technical\n\n## REQUIRED FIELDS\n- **project_number**");
+
+        var learningService = new LearningService(repository, skillRegistry, llm, logger);
+
+        await learningService.LearnFromSuccessfulProcessingAsync(
+            "Technical document",
+            "{\"project_number\":\"2025/085\"}",
+            CancellationToken.None);
+
+        await skillRegistry.Received(1).GetSkillInstructionsAsync(
+            "technical-processor",
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task SuggestImprovedTagsAsync_AliasType_UsesCanonicalSkillContext()
+    {
+        var repository = Substitute.For<IProcessedFileRepository>();
+        var skillRegistry = Substitute.For<ISkillRegistry>();
+        var llm = Substitute.For<ILlmService>();
+        var logger = NullLogger<LearningService>.Instance;
+
+        skillRegistry.GetAllSkillNames().Returns(["technical-processor"]);
+        skillRegistry.GetSkillInfo("technical-processor").Returns(("Technical docs", new[] { "Technical" }));
+        skillRegistry.GetSkillNameForDocumentType("Technical document").Returns((string?)null);
+        skillRegistry.GetSkillNameForDocumentType("Technical").Returns("technical-processor");
+        skillRegistry.GetSkillInstructionsAsync("technical-processor", Arg.Any<CancellationToken>())
+            .Returns("# Technical\n\n## REQUIRED FIELDS\n- **project_number**");
+        llm.GenerateAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<float>(),
+                Arg.Any<CancellationToken>())
+            .Returns(Result.Ok("[\"technical\",\"project-number\"]"));
+
+        var learningService = new LearningService(repository, skillRegistry, llm, logger);
+        var file = new ProcessedFile
+        {
+            Id = Guid.NewGuid(),
+            OriginalFileName = "tech.png",
+            OriginalFilePath = "C:\\temp\\tech.png",
+            DocumentType = "Technical document",
+            FileCategory = FileCategory.Image,
+            Summary = "Electrical works table",
+            StructuredDataJson = "{\"project_number\":\"2025/085\"}",
+            Tags = []
+        };
+
+        var tags = await learningService.SuggestImprovedTagsAsync(file, CancellationToken.None);
+
+        tags.Should().BeEquivalentTo(["technical", "project-number"]);
+        await skillRegistry.Received(1).GetSkillInstructionsAsync(
+            "technical-processor",
+            Arg.Any<CancellationToken>());
+        await llm.Received(1).GenerateAsync(
+            Arg.Any<string>(),
+            Arg.Is<string>(prompt => prompt.Contains("mapped skill type: Technical")
+                && prompt.Contains("project_number")),
+            0.2f,
+            Arg.Any<CancellationToken>());
     }
 }
 
