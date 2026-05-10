@@ -1,4 +1,9 @@
+using System.Text.Json;
+using FileSentinel.Application.Features.FileProcessing.Saga;
+using FileSentinel.Application.Processing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using FileSentinel.Domain;
 
 namespace FileSentinel.Infrastructure.Data;
@@ -10,11 +15,30 @@ public class ApplicationDbContext : DbContext
     public DbSet<ProcessingJob> ProcessingJobs => Set<ProcessingJob>();
     public DbSet<ClassificationCorrection> ClassificationCorrections => Set<ClassificationCorrection>();
     public DbSet<DocumentChunk> DocumentChunks => Set<DocumentChunk>();
+    public DbSet<FileProcessingSaga> SagaStates => Set<FileProcessingSaga>();
 
     public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : base(options) { }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        var tagsConverter = new ValueConverter<List<string>, string>(
+            value => SerializeTags(value),
+            value => DeserializeTags(value));
+
+        var tagsComparer = new ValueComparer<List<string>>(
+            (left, right) => SerializeTags(left) == SerializeTags(right),
+            value => SerializeTags(value).GetHashCode(),
+            value => CloneTags(value));
+
+        var stepTimingsConverter = new ValueConverter<Dictionary<string, TimeSpan>, string>(
+            value => SerializeStepTimings(value),
+            value => DeserializeStepTimings(value));
+
+        var stepTimingsComparer = new ValueComparer<Dictionary<string, TimeSpan>>(
+            (left, right) => SerializeStepTimings(left) == SerializeStepTimings(right),
+            value => SerializeStepTimings(value).GetHashCode(),
+            value => CloneStepTimings(value));
+
         modelBuilder.Entity<ProcessedFile>(e =>
         {
             e.HasKey(p => p.Id);
@@ -37,6 +61,41 @@ public class ApplicationDbContext : DbContext
             e.HasMany(p => p.Chunks).WithOne(c => c.ParentFile)
                 .HasForeignKey(c => c.ParentFileId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<FileProcessingSaga>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.FilePath).IsRequired().HasMaxLength(1024);
+            e.Property(x => x.FileName).HasMaxLength(255);
+            e.Property(x => x.FileHash).HasMaxLength(128).HasDefaultValue("").ValueGeneratedNever();
+            e.Property(x => x.MimeType).HasMaxLength(256).HasDefaultValue("").ValueGeneratedNever();
+            e.Property(x => x.ExtractedText).HasDefaultValue("").ValueGeneratedNever();
+            e.Property(x => x.DocumentType).HasMaxLength(100).HasDefaultValue(WellKnownDocumentTypes.Unknown).ValueGeneratedNever();
+            e.Property(x => x.SkillName).HasMaxLength(255).HasDefaultValue("").ValueGeneratedNever();
+            e.Property(x => x.StructuredDataJson).HasDefaultValue("{}").ValueGeneratedNever();
+            e.Property(x => x.ConfidenceDataJson).HasDefaultValue("{}").ValueGeneratedNever();
+            e.Property(x => x.Summary).HasDefaultValue("").ValueGeneratedNever();
+            e.Property(x => x.ErrorMessage);
+            e.Property(x => x.FailedStep).HasMaxLength(100);
+            e.Property(x => x.ForceReprocess).HasDefaultValue(false).ValueGeneratedNever();
+            e.Property(x => x.Status).HasDefaultValue(ProcessingStatus.Detected).ValueGeneratedNever();
+
+            var tagsProperty = e.Property(x => x.Tags)
+                .HasConversion(tagsConverter)
+                .HasColumnName("TagsJson")
+                .ValueGeneratedNever();
+            tagsProperty.Metadata.SetValueComparer(tagsComparer);
+
+            var timingsProperty = e.Property(x => x.StepTimings)
+                .HasConversion(stepTimingsConverter)
+                .HasColumnName("StepTimingsJson")
+                .ValueGeneratedNever();
+            timingsProperty.Metadata.SetValueComparer(stepTimingsComparer);
+
+            e.HasIndex(x => x.FilePath);
+            e.HasIndex(x => x.Status);
+            e.HasIndex(x => x.DetectedAt);
         });
 
         modelBuilder.Entity<FileTag>(e =>
@@ -78,4 +137,29 @@ public class ApplicationDbContext : DbContext
         });
     }
 
+    private static string SerializeTags(List<string>? value)
+        => JsonSerializer.Serialize(value ?? new List<string>(), (JsonSerializerOptions?)null);
+
+    private static List<string> DeserializeTags(string value)
+        => JsonSerializer.Deserialize<List<string>>(value, (JsonSerializerOptions?)null) ?? new List<string>();
+
+    private static List<string> CloneTags(List<string>? value)
+        => value is null ? new List<string>() : value.ToList();
+
+    private static string SerializeStepTimings(Dictionary<string, TimeSpan>? value)
+        => JsonSerializer.Serialize(value ?? new Dictionary<string, TimeSpan>(), (JsonSerializerOptions?)null);
+
+    private static Dictionary<string, TimeSpan> DeserializeStepTimings(string value)
+        => JsonSerializer.Deserialize<Dictionary<string, TimeSpan>>(value, (JsonSerializerOptions?)null)
+           ?? new Dictionary<string, TimeSpan>();
+
+    private static Dictionary<string, TimeSpan> CloneStepTimings(Dictionary<string, TimeSpan>? value)
+        => value is null ? new Dictionary<string, TimeSpan>() : value.ToDictionary(x => x.Key, x => x.Value);
+
 }
+
+
+
+
+
+

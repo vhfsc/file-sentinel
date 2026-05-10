@@ -62,17 +62,3 @@ dotnet run --project src/FileSentinel.Console -- --service
 
 ---
 
-## Architecture Standards Applied
-
-| ADR | How Applied |
-|-----|-------------|
-| [ADR-001](../../Architecture_Standards/ADR-001-backend-vertical-slice-architecture.md) | Vertical slice features, CQRS with Wolverine |
-| [ADR-002](../../Architecture_Standards/ADR-002-result-pattern-fluentresults.md) | `Result<T>` everywhere, no exception flow control |
-| [ADR-006](../../Architecture_Standards/ADR-006-wolverine-saga-pattern.md) | File Processing Saga (detect → extract → classify → store) |
-| [ADR-007](../../Architecture_Standards/ADR-007-structured-logging-serilog.md) | Serilog structured logging with correlation IDs |
-| [ADR-014](../../Architecture_Standards/ADR-014-ai-agent-multi-agent-pipeline.md) | Multi-agent pipeline for complex document analysis |
-| [ADR-015](../../Architecture_Standards/ADR-015-ai-skills-standard.md) | SKILL.md for each file type processor |
-| [ADR-016](../../Architecture_Standards/ADR-016-ai-memory-architecture.md) | Episode database for processed file history |
-| [ADR-017](../../Architecture_Standards/ADR-017-ai-integration-ollama-mcp-gpu.md) | GPU gate, model management, graceful degradation |
-| [ADR-018](../../Architecture_Standards/ADR-018-testing-standards.md) | xUnit + NSubstitute + FluentAssertions |
-| [ADR-023](../../Architecture_Standards/ADR-023-configuration-options-pattern.md) | `IOptions<T>` with validation for all config |

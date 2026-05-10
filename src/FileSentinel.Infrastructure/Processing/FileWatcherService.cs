@@ -1,10 +1,15 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Wolverine;
+using FileSentinel.Domain;
+using FluentResults;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using FileSentinel.Application.Configuration;
 using FileSentinel.Application.Interfaces;
 using FileSentinel.Application.Processing;
+using FileSentinel.Application.Queries;
+using FileSentinel.Application.Features.FileProcessing.Commands;
 using FileSentinel.Infrastructure;
 using FileSentinel.Infrastructure.Skills;
 using FileSentinel.Infrastructure.Webhooks;
@@ -20,6 +25,7 @@ public class FileWatcherService : BackgroundService
     private readonly WatcherRuntimeState _runtimeState;
     private readonly ProcessingOptions _processingOptions;
     private readonly ILogger<FileWatcherService> _logger;
+    private readonly FileProcessingNotifications? _notifications;
     private FileSystemWatcher? _watcher;
     private readonly FileQueue _pending;
     private readonly SemaphoreSlim _processingLock = new(1, 1);
@@ -41,7 +47,8 @@ public class FileWatcherService : BackgroundService
         IOptionsMonitor<WatcherOptions> optionsMonitor,
         WatcherRuntimeState runtimeState,
         IOptions<ProcessingOptions> processingOptions,
-        ILogger<FileWatcherService> logger)
+        ILogger<FileWatcherService> logger,
+        FileProcessingNotifications? notifications = null)
     {
         _scopeFactory = scopeFactory;
         _loadMonitor = loadMonitor;
@@ -50,7 +57,14 @@ public class FileWatcherService : BackgroundService
         _runtimeState = runtimeState;
         _processingOptions = processingOptions.Value;
         _logger = logger;
+        _notifications = notifications;
         _pending = new FileQueue();
+
+        if (_notifications is not null)
+        {
+            _notifications.FileProcessed += HandleFileProcessedNotification;
+            _notifications.ProcessingStateChanged += HandleProcessingStateNotification;
+        }
     }
 
     public string GetProcessedFolder()
@@ -103,13 +117,29 @@ public class FileWatcherService : BackgroundService
             ? SearchOption.AllDirectories
             : SearchOption.TopDirectoryOnly;
 
+        var trackedFiles = LoadTrackedFileIndex();
+        var enqueuedCount = 0;
+        var skippedCount = 0;
+
         foreach (var file in Directory.EnumerateFiles(folder, "*", searchOption))
         {
-            if (!ShouldIgnore(file, options))
-                _pending.Enqueue(file);
+            if (ShouldIgnore(file, options))
+                continue;
+
+            if (ShouldSkipTrackedFileOnStartup(file, trackedFiles))
+            {
+                skippedCount++;
+                continue;
+            }
+
+            _pending.Enqueue(file);
+            enqueuedCount++;
         }
 
-        _logger.LogInformation("Enqueued {Count} existing files for processing", _pending.Count);
+        _logger.LogInformation(
+            "Startup scan complete: enqueued {Enqueued} files, skipped {Skipped} unchanged tracked files",
+            enqueuedCount,
+            skippedCount);
     }
 
     public void StopWatching()
@@ -130,14 +160,23 @@ public class FileWatcherService : BackgroundService
     /// <summary>
     /// Force reprocess a file — removes old DB record and vector data, then reprocesses.
     /// </summary>
-    public void EnqueueForReprocessing(string filePath)
+    public void EnqueueForReprocessing(string filePath, string? preferredDocumentType = null)
     {
         lock (_forceReprocess)
+        {
             _forceReprocess.Add(filePath);
+
+            if (string.IsNullOrWhiteSpace(preferredDocumentType))
+                _preferredReprocessTypes.Remove(filePath);
+            else
+                _preferredReprocessTypes[filePath] = preferredDocumentType.Trim();
+        }
+
         _pending.EnqueueForce(filePath);
     }
 
     private readonly HashSet<string> _forceReprocess = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _preferredReprocessTypes = new(StringComparer.OrdinalIgnoreCase);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -160,6 +199,12 @@ public class FileWatcherService : BackgroundService
                     continue;
                 }
 
+                if (_isProcessing)
+                {
+                    await Task.Delay(250, stoppingToken);
+                    continue;
+                }
+
                 if (_pending.TryDequeue(out var filePath))
                 {
                     if (await _loadMonitor.IsSystemBusyAsync(stoppingToken))
@@ -175,18 +220,8 @@ public class FileWatcherService : BackgroundService
                         continue;
                     }
 
-                    // Acquire processing lock — ensures only one file is processed at a time
-                    await _processingLock.WaitAsync(stoppingToken);
-                    try
-                    {
-                        _isProcessing = true;
-                        await ProcessFileInScopeAsync(filePath, stoppingToken);
-                    }
-                    finally
-                    {
-                        _isProcessing = false;
-                        _processingLock.Release();
-                    }
+                    _isProcessing = true;
+                    await ProcessFileInScopeAsync(filePath, stoppingToken);
                 }
                 else
                 {
@@ -196,6 +231,7 @@ public class FileWatcherService : BackgroundService
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
+                _isProcessing = false;
                 _logger.LogError(ex, "Error in file watcher loop");
                 await Task.Delay(5000, stoppingToken);
             }
@@ -210,72 +246,31 @@ public class FileWatcherService : BackgroundService
         _logger.LogInformation("Processing file: {File}", filePath);
 
         var forceReprocess = false;
+        string? preferredDocumentType = null;
         lock (_forceReprocess)
+        {
             forceReprocess = _forceReprocess.Remove(filePath);
+            _preferredReprocessTypes.TryGetValue(filePath, out preferredDocumentType);
+            _preferredReprocessTypes.Remove(filePath);
+        }
 
         using var scope = _scopeFactory.CreateScope();
-        var pipeline = scope.ServiceProvider.GetRequiredService<FileProcessingPipeline>();
+        var bus = scope.ServiceProvider.GetRequiredService<Wolverine.IMessageBus>();
 
-        pipeline.OnStateChanged += state =>
+        try
         {
-            try { OnProcessingStateChanged?.Invoke(state); }
-            catch { /* ignore */ }
-        };
-
-        var result = await pipeline.ProcessFileAsync(filePath, forceReprocess, ct);
-
-        if (result.IsSuccess)
-        {
-            _logger.LogInformation("Processed {File} → {Type}", Path.GetFileName(filePath), result.Value.DocumentType);
-
-            // Fire webhook notification
-            try { await _webhookService.NotifyFileProcessedAsync(result.Value, ct); }
-            catch (Exception ex) { _logger.LogDebug(ex, "Webhook notification failed"); }
-
-            // Feed learning service for skill improvement
-            if (!string.IsNullOrEmpty(result.Value.StructuredDataJson) && result.Value.StructuredDataJson != "{}")
-            {
-                try
-                {
-                    var learningService = scope.ServiceProvider.GetService<ILearningService>();
-                    if (learningService is not null)
-                    {
-                        await learningService.LearnFromSuccessfulProcessingAsync(result.Value.DocumentType, result.Value.StructuredDataJson, ct);
-
-                        // Auto-create a detailed skill if this is a new document type with no matching skill
-                        var skillRegistry = scope.ServiceProvider.GetService<ISkillRegistry>();
-                        if (skillRegistry?.GetSkillNameForDocumentType(result.Value.DocumentType) is null)
-                        {
-                            var created = await learningService.AutoCreateSkillFromExtractionAsync(result.Value, ct);
-                            if (created)
-                                _logger.LogInformation("Auto-created skill for new type: {Type}", result.Value.DocumentType);
-                        }
-                    }
-                }
-                catch (Exception ex) { _logger.LogDebug(ex, "Learning feedback failed"); }
-            }
+            await bus.PublishAsync(new FileDetectedEvent(
+                filePath,
+                Path.GetFileName(filePath),
+                DateTime.UtcNow,
+                forceReprocess,
+                preferredDocumentType));
         }
-        else
+        catch
         {
-            var options = GetWatcherOptions();
-            var errorMsg = result.Errors.First().Message;
-            _logger.LogWarning("Failed {File}: {Error}", Path.GetFileName(filePath), errorMsg);
-
-            // Move to _failed folder unless it's a duplicate detection (not a processing failure)
-            // or KeepFilesInPlace mode is enabled
-            if (!errorMsg.StartsWith("Duplicate file:", StringComparison.Ordinal) && !options.KeepFilesInPlace)
-            {
-                try { pipeline.MoveToFailed(filePath); }
-                catch (Exception ex) { _logger.LogDebug(ex, "Failed to move file to _failed folder"); }
-            }
-
-            // Fire webhook for failure
-            try { await _webhookService.NotifyFileFailedAsync(filePath, errorMsg, ct); }
-            catch (Exception ex) { _logger.LogDebug(ex, "Webhook failure notification failed"); }
+            _isProcessing = false;
+            throw;
         }
-
-        OnFileProcessed?.Invoke(filePath, result.IsSuccess,
-            result.IsFailed ? result.Errors.First().Message : null);
     }
 
     private void OnCreated(object sender, FileSystemEventArgs e)
@@ -306,6 +301,48 @@ public class FileWatcherService : BackgroundService
     private WatcherOptions LoadConfiguredWatcherOptions()
         => AppSettingsFile.ReadSection<WatcherOptions>(WatcherOptions.Section)
            ?? WatcherRuntimeState.Clone(_optionsMonitor.CurrentValue);
+
+    private Dictionary<string, TrackedFileSnapshot> LoadTrackedFileIndex()
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<IProcessedFileRepository>();
+            var trackedFiles = repo.GetTrackedFileSnapshotsAsync().GetAwaiter().GetResult();
+
+            return trackedFiles
+                .Where(file => !string.IsNullOrWhiteSpace(file.OriginalFilePath))
+                .GroupBy(file => file.OriginalFilePath, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group
+                        .OrderByDescending(file => file.ProcessedAt ?? DateTime.MinValue)
+                        .First(),
+                    StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to load tracked file index for startup scan; falling back to full scan");
+            return new Dictionary<string, TrackedFileSnapshot>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static bool ShouldSkipTrackedFileOnStartup(
+        string filePath,
+        IReadOnlyDictionary<string, TrackedFileSnapshot> trackedFiles)
+    {
+        if (!trackedFiles.TryGetValue(filePath, out var trackedFile))
+            return false;
+
+        if (!trackedFile.ProcessedAt.HasValue)
+            return false;
+
+        var info = new FileInfo(filePath);
+        if (!info.Exists || info.Length != trackedFile.FileSizeBytes)
+            return false;
+
+        return info.LastWriteTimeUtc <= trackedFile.ProcessedAt.Value.ToUniversalTime();
+    }
 
     private string GetProcessedFolder(WatcherOptions options)
     {
@@ -361,6 +398,18 @@ public class FileWatcherService : BackgroundService
         return false;
     }
 
+    private void HandleFileProcessedNotification(string filePath, bool success, string? error)
+    {
+        _isProcessing = false;
+        OnFileProcessed?.Invoke(filePath, success, error);
+    }
+
+    private void HandleProcessingStateNotification(FileProcessingState state)
+    {
+        _isProcessing = state.Status is not Domain.ProcessingStatus.Completed and not Domain.ProcessingStatus.Failed;
+        OnProcessingStateChanged?.Invoke(state);
+    }
+
     private class FileQueue
     {
         private readonly Queue<string> _queue = new();
@@ -404,3 +453,4 @@ public class FileWatcherService : BackgroundService
         }
     }
 }
+

@@ -18,6 +18,14 @@ public class ProcessedFileRepository : IProcessedFileRepository
         => await _db.ProcessedFiles.AsNoTracking().WhereCompleted()
             .FirstOrDefaultAsync(f => f.FileHash == fileHash, ct);
 
+    public async Task<IReadOnlyList<TrackedFileSnapshot>> GetTrackedFileSnapshotsAsync(CancellationToken ct = default)
+        => await _db.ProcessedFiles.AsNoTracking().WhereCompleted()
+            .Select(file => new TrackedFileSnapshot(
+                file.OriginalFilePath,
+                file.FileSizeBytes,
+                file.ProcessedAt))
+            .ToListAsync(ct);
+
     public async Task<IReadOnlyList<ProcessedFile>> GetRecentAsync(int count = 50, CancellationToken ct = default)
         => await _db.ProcessedFiles.AsNoTracking().Include(f => f.Tags)
             .OrderByNewest()

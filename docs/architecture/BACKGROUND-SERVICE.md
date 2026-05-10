@@ -1,7 +1,6 @@
 # File Sentinel — Background Service Design
 
-**Date:** 2026-04-12  
-**References:** ADR-017 (GPU Management), Microsoft.Extensions.Hosting
+**Date:** 2026-04-12
 
 ---
 

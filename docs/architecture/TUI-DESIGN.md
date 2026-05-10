@@ -140,9 +140,14 @@ Current interaction model:
 │                                                                            │
 │  Tags: [invoices] [water] [city-water-company] [+Add]                     │
 │                                                                            │
-│ [Reprocess] [Fix Extraction] [Delete]                                     │
+│ [Save Changes] [Reprocess] [Edit Skill] [Close]                           │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
+
+Current implementation notes:
+- Changing `Document Type` records a correction. If the corrected type already maps to an existing skill, explicit reprocess reuses that skill mapping instead of creating a new automatic skill version.
+- `Edit Skill` offers guided and advanced modes. Both expose structured-vision mode and an approximate token/context budget so long skills are easier to reason about before saving.
+- Skill saves sanitize YAML frontmatter back to the supported contract (`name`, `description`, `documentTypes`, optional `version`), and load/save failures are surfaced as dialogs instead of crashing the TUI.
 
 ---
 

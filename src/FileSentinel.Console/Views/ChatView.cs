@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Terminal.Gui;
 using Microsoft.Extensions.DependencyInjection;
 using FileSentinel.Application.Queries;
@@ -10,8 +11,13 @@ public class ChatView : View, IRefreshable
     private readonly IServiceProvider _services;
     private readonly TextView _chatDisplay;
     private readonly TextField _inputField;
+    private readonly Label _focusLabel;
     private readonly Label _statusLabel;
     private readonly List<(string Role, string Text)> _conversationHistory = [];
+    private readonly List<string> _frozenFiles = [];
+    private readonly List<string> _frozenTags = [];
+    private readonly List<string> _recentContextFiles = [];
+    private readonly List<string> _latestSourceFiles = [];
 
     // Autocomplete cache
     private List<string> _fileNames = [];
@@ -28,7 +34,7 @@ public class ChatView : View, IRefreshable
             X = 0,
             Y = 0,
             Width = Dim.Fill(),
-            Height = Dim.Fill(3)
+            Height = Dim.Fill(4)
         };
 
         _chatDisplay = new TextView
@@ -45,6 +51,7 @@ public class ChatView : View, IRefreshable
         AppendToDisplay("Welcome to File Sentinel Chat! Ask questions about your processed files.");
         AppendToDisplay("Examples: \"How many invoices do I have?\" or \"Summarize the latest receipt\"");
         AppendToDisplay("Tip: Use @file:filename to target a specific file, #tag to filter by tag");
+        AppendToDisplay("     Explicit targets stay frozen for the current chat until you clear the focus");
         AppendToDisplay("     Press Tab or Ctrl+Space to autocomplete file/tag names");
         AppendToDisplay("     \"sum the values of all #electricity bills\" or \"@file:edp_bill.pdf what is the total?\"");
         AppendToDisplay(new string('─', 70));
@@ -79,6 +86,29 @@ public class ChatView : View, IRefreshable
         };
         newChatButton.Clicked += () => ClearConversation();
 
+        var clearFocusButton = new Button("Clear Focus")
+        {
+            X = Pos.AnchorEnd(24),
+            Y = 0
+        };
+        clearFocusButton.Clicked += () => ClearFocus();
+
+        var openSourceButton = new Button("Open Source")
+        {
+            X = Pos.AnchorEnd(39),
+            Y = 0
+        };
+        openSourceButton.Clicked += () => OpenLatestSource();
+
+        _focusLabel = new Label("")
+        {
+            X = 0,
+            Y = Pos.AnchorEnd(3),
+            Width = Dim.Fill(),
+            TextAlignment = TextAlignment.Left
+        };
+        UpdateFocusLabel();
+
         _statusLabel = new Label("")
         {
             X = 0,
@@ -86,7 +116,7 @@ public class ChatView : View, IRefreshable
             Width = Dim.Fill()
         };
 
-        Add(chatFrame, inputLabel, _inputField, sendButton, newChatButton, _statusLabel);
+        Add(chatFrame, inputLabel, _inputField, sendButton, newChatButton, clearFocusButton, openSourceButton, _focusLabel, _statusLabel);
 
         // Handle Enter key and autocomplete triggers
         _inputField.KeyPress += (e) =>
@@ -284,25 +314,17 @@ public class ChatView : View, IRefreshable
             current += "\n";
         current += text;
         _chatDisplay.Text = current;
-
-        // Scroll to bottom
-        var lines = current.Split('\n');
-        if (lines.Length > 0)
-        {
-            _chatDisplay.CursorPosition = new Point(0, lines.Length - 1);
-            _chatDisplay.ScrollTo(lines.Length - 1);
-        }
+        ScrollToBottom();
     }
 
     private void ScrollToBottom()
     {
-        var text = _chatDisplay.Text?.ToString() ?? "";
-        var lines = text.Split('\n');
-        if (lines.Length > 0)
-        {
-            _chatDisplay.CursorPosition = new Point(0, lines.Length - 1);
-            _chatDisplay.ScrollTo(lines.Length - 1);
-        }
+        if (string.IsNullOrEmpty(_chatDisplay.Text?.ToString()))
+            return;
+
+        _chatDisplay.MoveEnd();
+        _chatDisplay.ScrollTo(_chatDisplay.CurrentRow, false);
+        _chatDisplay.SetNeedsDisplay();
     }
 
     private void SendMessage()
@@ -311,7 +333,7 @@ public class ChatView : View, IRefreshable
         if (string.IsNullOrEmpty(query)) return;
 
         _conversationHistory.Add(("user", query));
-        AppendToDisplay($"\nYou: {query}");
+        AppendToDisplay($"You: {query}");
         _inputField.Text = "";
         _statusLabel.Text = "Thinking...";
 
@@ -319,11 +341,15 @@ public class ChatView : View, IRefreshable
         var (_, targetFiles, targetTags) = RagQueryHandler.ParseQueryDirectives(query);
         if (targetFiles.Count > 0 || targetTags.Count > 0)
         {
-            var targets = new List<string>();
-            if (targetFiles.Count > 0) targets.Add($"files: {string.Join(", ", targetFiles)}");
-            if (targetTags.Count > 0) targets.Add($"tags: {string.Join(", ", targetTags)}");
-            AppendToDisplay($"    [Targeting {string.Join(" + ", targets)}]");
+            FreezeTargets(targetFiles, targetTags);
+            AppendToDisplay($"    [Targeting {ChatFocusState.FormatTargetSummary(targetFiles, targetTags)}]");
         }
+        else if (_frozenFiles.Count > 0 || _frozenTags.Count > 0)
+        {
+            AppendToDisplay($"    [Using frozen focus: {ChatFocusState.FormatTargetSummary(_frozenFiles, _frozenTags)}]");
+        }
+
+        var effectiveQuery = ChatFocusState.BuildEffectiveQuery(query, targetFiles, targetTags, _frozenFiles, _frozenTags);
 
         Task.Run(async () =>
         {
@@ -333,7 +359,7 @@ public class ChatView : View, IRefreshable
                 var rag = scope.ServiceProvider.GetRequiredService<RagQueryHandler>();
 
                 // Pass conversation history for multi-turn context
-                var result = await rag.QueryAsync(query!, _conversationHistory);
+                var result = await rag.QueryAsync(effectiveQuery, _conversationHistory);
 
                 Terminal.Gui.Application.MainLoop.Invoke(() =>
                 {
@@ -341,32 +367,41 @@ public class ChatView : View, IRefreshable
                     {
                         var response = result.Value;
                         _conversationHistory.Add(("assistant", response.Answer));
+                        SetLatestSourceFiles(response.Sources, response.SourceFiles);
 
-                        AppendToDisplay($"\nAI: {response.Answer}");
+                        if (_frozenFiles.Count == 0 && _frozenTags.Count == 0)
+                            SetRecentContextFiles(response.SourceFiles);
+
+                        AppendToDisplay($"AI: {response.Answer}");
 
                         // Source traceability
                         if (response.Sources is { Count: > 0 })
                         {
                             var sourceLines = response.Sources.Take(5)
-                                .Select(s => s.Field != null ? $"{s.FileName} ({s.DataSource}.{s.Field})" : $"{s.FileName} ({s.DataSource})")
+                                .Select((s, index) => s.Field != null
+                                    ? $"[{index + 1}] {s.FileName} ({s.DataSource}.{s.Field})"
+                                    : $"[{index + 1}] {s.FileName} ({s.DataSource})")
                                 .ToList();
-                            AppendToDisplay($"    Sources: {string.Join(", ", sourceLines)}");
+                            AppendToDisplay($"    Sources: {string.Join(", ", sourceLines)} | Open Source to open one");
                         }
                         else if (response.SourceFiles is { Count: > 0 })
                         {
                             var visibleSources = response.SourceFiles.Take(4).ToList();
                             var suffix = response.SourceFiles.Count > visibleSources.Count ? ", ..." : "";
-                            AppendToDisplay($"    Sources: {string.Join(", ", visibleSources)}{suffix}");
+                            var numberedSources = visibleSources.Select((source, index) => $"[{index + 1}] {source}").ToList();
+                            AppendToDisplay($"    Sources: {string.Join(", ", numberedSources)}{suffix} | Open Source to open one");
                         }
                         AppendToDisplay($"    [Confidence: {response.Confidence} | {response.SourceCount} sources | {response.QueryType}]");
                     }
                     else
                     {
-                        AppendToDisplay($"\nError: {result.Errors.First().Message}");
+                        _latestSourceFiles.Clear();
+                        AppendToDisplay($"Error: {result.Errors.First().Message}");
                     }
 
                     AppendToDisplay(new string('─', 70));
                     ScrollToBottom();
+                    UpdateFocusLabel();
                     _statusLabel.Text = "";
                 });
             }
@@ -374,7 +409,7 @@ public class ChatView : View, IRefreshable
             {
                 Terminal.Gui.Application.MainLoop.Invoke(() =>
                 {
-                    AppendToDisplay($"\nError: {ex.Message}");
+                    AppendToDisplay($"Error: {ex.Message}");
                     _statusLabel.Text = "";
                 });
             }
@@ -385,10 +420,150 @@ public class ChatView : View, IRefreshable
     {
         _conversationHistory.Clear();
         _chatDisplay.Text = "";
+        _frozenFiles.Clear();
+        _frozenTags.Clear();
+        _recentContextFiles.Clear();
+        _latestSourceFiles.Clear();
         AppendToDisplay("New conversation started. Ask anything about your files!");
         AppendToDisplay(new string('─', 70));
+        UpdateFocusLabel();
         _inputField.SetFocus();
     }
+
+    private void ClearFocus()
+    {
+        _frozenFiles.Clear();
+        _frozenTags.Clear();
+        _recentContextFiles.Clear();
+        UpdateFocusLabel();
+        _statusLabel.Text = "Frozen focus cleared. The next message will use generic retrieval.";
+    }
+
+    private void FreezeTargets(IEnumerable<string> files, IEnumerable<string> tags)
+    {
+        _frozenFiles.Clear();
+        _frozenFiles.AddRange(files.Where(f => !string.IsNullOrWhiteSpace(f)).Distinct(StringComparer.OrdinalIgnoreCase));
+
+        _frozenTags.Clear();
+        _frozenTags.AddRange(tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase));
+
+        _recentContextFiles.Clear();
+        UpdateFocusLabel();
+    }
+
+    private void SetRecentContextFiles(IReadOnlyList<string>? files)
+    {
+        _recentContextFiles.Clear();
+        if (files is null)
+        {
+            UpdateFocusLabel();
+            return;
+        }
+
+        _recentContextFiles.AddRange(files
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(5));
+        UpdateFocusLabel();
+    }
+
+    private void SetLatestSourceFiles(IReadOnlyList<SourceDetail>? sources, IReadOnlyList<string>? sourceFiles)
+    {
+        _latestSourceFiles.Clear();
+
+        if (sources is { Count: > 0 })
+        {
+            _latestSourceFiles.AddRange(sources
+                .Select(source => source.FileName)
+                .Where(file => !string.IsNullOrWhiteSpace(file))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(10));
+        }
+
+        if (_latestSourceFiles.Count > 0 || sourceFiles is null)
+            return;
+
+        _latestSourceFiles.AddRange(sourceFiles
+            .Where(file => !string.IsNullOrWhiteSpace(file))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(10));
+    }
+
+    private void OpenLatestSource()
+    {
+        if (_latestSourceFiles.Count == 0)
+        {
+            _statusLabel.Text = "No source files available from the latest answer.";
+            return;
+        }
+
+        var dialog = new Dialog("Open Source", 70, Math.Min(_latestSourceFiles.Count + 6, 20));
+        var listView = new ListView(_latestSourceFiles)
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(1)
+        };
+
+        listView.OpenSelectedItem += _ =>
+        {
+            var selected = _latestSourceFiles[listView.SelectedItem];
+            Terminal.Gui.Application.RequestStop();
+            OpenSourceFileAsync(selected);
+        };
+
+        var cancelBtn = new Button("Cancel");
+        cancelBtn.Clicked += () => Terminal.Gui.Application.RequestStop();
+        dialog.AddButton(cancelBtn);
+        dialog.Add(listView);
+        listView.SetFocus();
+        Terminal.Gui.Application.Run(dialog);
+    }
+
+    private void OpenSourceFileAsync(string sourceFileName)
+    {
+        _statusLabel.Text = $"Opening {sourceFileName}...";
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                using var scope = _services.CreateScope();
+                var repo = scope.ServiceProvider.GetRequiredService<IProcessedFileRepository>();
+                var matches = await repo.FindByFileNameAsync(sourceFileName);
+                var file = matches.FirstOrDefault();
+
+                var path = file?.StoredFilePath;
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                    path = file?.OriginalFilePath;
+
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                {
+                    Terminal.Gui.Application.MainLoop.Invoke(() =>
+                        _statusLabel.Text = $"Source file not found on disk: {sourceFileName}");
+                    return;
+                }
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = path,
+                    UseShellExecute = true
+                });
+
+                Terminal.Gui.Application.MainLoop.Invoke(() =>
+                    _statusLabel.Text = $"Opened source: {sourceFileName}");
+            }
+            catch (Exception ex)
+            {
+                Terminal.Gui.Application.MainLoop.Invoke(() =>
+                    _statusLabel.Text = $"Failed to open source: {ex.Message}");
+            }
+        });
+    }
+
+    private void UpdateFocusLabel()
+        => _focusLabel.Text = ChatFocusState.GetFocusLabel(_frozenFiles, _frozenTags, _recentContextFiles);
 
     public void Refresh()
     {

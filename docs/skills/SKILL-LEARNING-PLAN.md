@@ -1,8 +1,7 @@
 # Skill Learning & Creation — Design Plan
 
 **Date:** 2026-04-12  
-**Status:** Planned (Phase 2)  
-**References:** ADR-015, ADR-016, PROJECT-PLAN.md
+**Status:** Planned (Phase 2)
 
 ---
 

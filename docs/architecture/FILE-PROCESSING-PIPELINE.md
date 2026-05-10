@@ -1,21 +1,31 @@
-# File Sentinel — File Processing Pipeline (Wolverine Saga)
+# File Sentinel — Persisted Wolverine Saga and Processing Pipeline
 
-**Date:** 2026-04-12  
-**References:** ADR-006 (Wolverine Saga), ADR-015 (Skills), ADR-002 (Result Pattern)
+**Date:** 2026-04-12
 
 ---
 
 ## 1. Overview
 
-Each file entering the watched folder triggers a **Wolverine Saga** that orchestrates multi-step processing with compensation on failure. The saga ensures:
+The current implementation uses a persisted **Wolverine saga** for orchestration and keeps **FileProcessingPipeline** as the step engine that performs the actual document-processing work. `FileWatcherService` publishes `FileDetectedEvent`, step handlers load and persist `FileProcessingSaga`, and the pipeline methods execute Detection, Extraction, Classification, Structured Extraction, Storage, and failure movement. The saga ensures:
 - Each step is durable (survives process restarts)
 - Failed steps trigger compensation (mark as failed, move to failed folder)
 - The file processing status is always trackable
-- Different file types route to different extraction skills
+
+`ProcessFileCommand` remains only as a compatibility entry point for direct pipeline invocation in narrow tests/manual flows; it is no longer the watcher's main runtime path.
 
 ---
 
-## 2. Saga State
+## 2. Runtime Model
+
+The current runtime is split across three cooperating types:
+
+- `FileProcessingSaga : Wolverine.Saga` is the persisted orchestration state stored in `ApplicationDbContext.SagaStates`.
+- `FileProcessingPipeline` contains the existing document-processing algorithm and the stepwise public operations used by the saga handlers.
+- `FileProcessingState` is a transient working DTO used by the pipeline, notifications, and UI state updates.
+
+The older generic `Saga<FileProcessingState>` examples are no longer accurate for Wolverine 5.32.0. The authoritative implementation uses a non-generic `Wolverine.Saga` with the saga object itself as the persisted state.
+
+## 3. Persisted Saga State
 
 ```csharp
 // Features/FileProcessing/Saga/FileProcessingState.cs
@@ -78,7 +88,7 @@ public enum FileProcessingStatus
 
 ---
 
-## 3. Commands & Events
+## 4. Commands & Events
 
 ```csharp
 // ── Events ──
@@ -139,7 +149,7 @@ public record StoreProcessedFileCommand(Guid SagaId);
 
 // Compensation
 public record MarkFileFailedCommand(Guid SagaId, string Reason);
-public record MoveToFailedFolderCommand(string FilePath, string Reason);
+public record MoveToFailedFolderCommand(Guid SagaId, string FilePath, string Error);
 ```
 
 ---
@@ -154,11 +164,10 @@ using Wolverine;
 using Wolverine.Persistence.Sagas;
 
 /// <summary>
-/// Orchestrates file processing: Detect → Extract → Classify → Structure → Store
-/// Each step emits a command/event that transitions the saga.
-/// On failure, compensation moves the file to the failed folder.
+/// Persists file processing state and emits the next command/event for each step.
+/// The heavy document-processing work still lives in FileProcessingPipeline.
 /// </summary>
-public class FileProcessingSaga : Saga<FileProcessingState>
+public class FileProcessingSaga : Wolverine.Saga
 {
     private readonly ILogger<FileProcessingSaga> _logger;
 
@@ -168,38 +177,54 @@ public class FileProcessingSaga : Saga<FileProcessingState>
     }
 
     // ─── STEP 1: File detected → Start saga, detect file type ───
-    public static (FileProcessingState, DetectFileTypeCommand) Start(
-        FileDetectedEvent @event)
+    public static (FileProcessingSaga, DetectFileTypeCommand) Start(
+        FileDetectedEvent @event,
+        ILogger<FileProcessingSaga> logger)
     {
-        var state = new FileProcessingState
+        var state = new FileProcessingSaga
         {
             Id = Guid.NewGuid(),
-            OriginalFilePath = @event.FilePath,
+            FilePath = @event.FilePath,
             FileName = @event.FileName,
-            Status = FileProcessingStatus.Detecting,
+            ForceReprocess = @event.ForceReprocess,
+            PreferredDocumentType = @event.PreferredDocumentType,
+            Status = ProcessingStatus.Detected,
             DetectedAt = @event.DetectedAt,
             StartedAt = DateTime.UtcNow
         };
 
-        return (state, new DetectFileTypeCommand(state.Id, @event.FilePath));
+        logger.LogInformation("Starting file processing saga {SagaId} for {File}", state.Id, state.FileName);
+
+        return (state, new DetectFileTypeCommand(
+            state.Id,
+            @event.FilePath,
+            @event.ForceReprocess,
+            @event.PreferredDocumentType));
     }
 
     // ─── STEP 2: Type identified → Extract raw content ───
     public ExtractFileContentCommand Handle(
         FileTypeIdentifiedEvent @event,
-        FileProcessingState state)
+        ILogger<FileProcessingSaga> logger)
     {
-        state.DetectedCategory = @event.Category;
-        state.MimeType = @event.MimeType;
-        state.Status = FileProcessingStatus.Extracting;
+        FileCategory = @event.Category;
+        MimeType = @event.MimeType;
+        FileHash = @event.FileHash;
 
-        _logger.LogInformation(
+        logger.LogInformation(
             "File {FileName} identified as {Category}, starting extraction",
-            state.FileName, @event.Category);
+            FileName, @event.Category);
 
-        return new ExtractFileContentCommand(
-            state.Id, state.OriginalFilePath, @event.Category);
+        return new ExtractFileContentCommand(Id, FilePath, @event.Category);
     }
+
+    // Current implementation notes:
+    // - Explicit reprocess can carry PreferredDocumentType when the user has already corrected
+    //   the document type to one that maps to an existing skill.
+    // - FileProcessingPipeline reuses that mapped skill during forced reprocess and can skip a
+    //   fresh classification pass for that file.
+    // - Failed-folder movement is now decided centrally by ShouldMoveToFailedFolder(...), which
+    //   returns false when KeepFilesInPlace=true, including saga compensation paths.
 
     // ─── STEP 3: Content extracted → Classify document type ───
     public ClassifyDocumentCommand Handle(
@@ -819,7 +844,7 @@ public class ExtractStructuredDataHandler
     {
         try
         {
-            // Load the skill-specific instructions (ADR-015 progressive disclosure L2)
+            // Load the skill-specific instructions 
             var skillInstructions = _skills.GetInstructions(command.SkillName);
 
             // Generate structured extraction
@@ -1216,3 +1241,6 @@ public class FileWatcherService : IFileWatcherService, IDisposable
     public void Dispose() => _watcher?.Dispose();
 }
 ```
+
+
+

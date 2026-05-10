@@ -295,8 +295,10 @@ public class FileDetailView
             {
                 using var scope = _services.CreateScope();
                 var repo = scope.ServiceProvider.GetRequiredService<IProcessedFileRepository>();
+                var skillRegistry = scope.ServiceProvider.GetService<ISkillRegistry>();
 
-                var newType = typeField.Text?.ToString()?.Trim() ?? _file.DocumentType;
+                var rawNewType = typeField.Text?.ToString()?.Trim() ?? _file.DocumentType;
+                var newType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(skillRegistry, rawNewType) ?? rawNewType;
                 var newSummary = summaryView.Text?.ToString()?.Trim() ?? _file.Summary;
                 var newJson = jsonView.Text?.ToString()?.Trim();
                 var newTagsText = tagsField.Text?.ToString()?.Trim() ?? "";
@@ -307,6 +309,9 @@ public class FileDetailView
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Select(t => new FileTag { Name = t.ToLowerInvariant() })
                     .ToList();
+
+                var hasMappedSkill = !string.IsNullOrWhiteSpace(newType)
+                    && skillRegistry?.GetSkillNameForDocumentType(newType) is not null;
 
                 // Check if type changed — record as correction for learning
                 var typeChanged = !string.Equals(newType, _file.DocumentType, StringComparison.OrdinalIgnoreCase);
@@ -348,7 +353,7 @@ public class FileDetailView
                 }
 
                 // If type changed, also trigger learning from corrections
-                if (typeChanged && learningService is not null)
+                if (typeChanged && learningService is not null && !hasMappedSkill)
                 {
                     await learningService.LearnFromCorrectionsAsync();
                 }
@@ -357,14 +362,14 @@ public class FileDetailView
                 if (refreshed is not null)
                     CopyFileState(refreshed);
 
-                // Check if the new type has no skill yet — offer to create one
-                var skillRegistry = typeChanged
-                    ? scope.ServiceProvider.GetService<ISkillRegistry>()
-                    : null;
-                var hasSkill = skillRegistry?.GetSkillNameForDocumentType(newType) is not null;
+                var successMessage = typeChanged
+                    ? hasMappedSkill
+                        ? $"Changes saved. Reprocess will reuse the existing '{newType}' skill mapping."
+                        : "Changes saved. This document type does not have a mapped skill yet."
+                    : "Changes saved.";
 
-                ShowSaveResult(Result.Ok(), "Changes saved. Learning system was updated.",
-                    offerSkillCreation: typeChanged && !hasSkill, newType: newType);
+                ShowSaveResult(Result.Ok(), successMessage,
+                    offerSkillCreation: typeChanged && !hasMappedSkill, newType: newType);
             }
             catch (Exception ex)
             {
@@ -452,14 +457,27 @@ public class FileDetailView
             return;
         }
 
-        watcher.EnqueueForReprocessing(sourcePath);
-        MessageBox.Query("Queued", $"File queued for reprocessing:\n{_file.OriginalFileName}", "OK");
+        var preferredDocumentType = ReprocessDocumentTypeHelper.GetPreferredDocumentType(_services, _file);
+        watcher.EnqueueForReprocessing(sourcePath, preferredDocumentType);
+
+        var queuedMessage = $"File queued for reprocessing:\n{_file.OriginalFileName}";
+        if (!string.IsNullOrWhiteSpace(preferredDocumentType))
+        {
+            queuedMessage += $"\n\nReprocess will reuse the existing skill mapping for: {preferredDocumentType}";
+        }
+
+        MessageBox.Query("Queued", queuedMessage, "OK");
         App.RequestStop();
     }
 
     private void ShowGuidedSkillEditor()
     {
         var skillName = ResolveSkillName();
+        if (!TryLoadSkillContentForEditor(skillName, out var loadedSkillContent))
+            return;
+
+        var currentSkillContent = loadedSkillContent ?? CreateSkillTemplate(skillName);
+        var initialMode = SkillInstructionOptionsParser.ParseOptionsFromSkillFile(currentSkillContent).StructuredVisionMode;
 
         var dialog = new Dialog($"Guided Skill Editor — {skillName}")
         {
@@ -478,24 +496,63 @@ public class FileDetailView
             X = 1, Y = 0
         };
 
-        var inputLabel = new Label("Your request:") { X = 1, Y = 6 };
+        var modeLabel = new Label("Structured vision mode:") { X = 1, Y = 6 };
+        var modeRadio = SkillEditorVisionModeHelper.CreateSelector(initialMode);
+        modeRadio.X = 26;
+        modeRadio.Y = 6;
+
+        var modeHelpLabel = new Label("Off = disable | Prefer = try vision then fallback | Force = require vision path")
+        {
+            X = 1,
+            Y = 9,
+            Width = Dim.Fill(1)
+        };
+
+        var inputLabel = new Label("Your request:") { X = 1, Y = 11 };
         var inputView = new TextView
         {
-            X = 1, Y = 7,
+            X = 1, Y = 12,
             Width = Dim.Fill(1),
             Height = 4,
             Text = ""
         };
 
-        var previewLabel = new Label("Preview of changes:") { X = 1, Y = 12 };
+        var previewLabel = new Label("") { X = 1, Y = 17, Width = Dim.Fill(1) };
         var previewView = new TextView
         {
-            X = 1, Y = 13,
+            X = 1, Y = 18,
             Width = Dim.Fill(1),
             Height = Dim.Fill(2),
             Text = "(Changes will appear here after you click 'Generate')",
             ReadOnly = true,
             WordWrap = false
+        };
+
+        void UpdatePreviewLabel(string? previewText)
+        {
+            var textForEstimate = string.IsNullOrWhiteSpace(previewText)
+                || previewText.StartsWith("(Changes will", StringComparison.Ordinal)
+                || previewText.StartsWith("Generating", StringComparison.Ordinal)
+                || previewText.StartsWith("Error", StringComparison.Ordinal)
+                    ? currentSkillContent
+                    : previewText;
+
+            previewLabel.Text = $"Preview of changes — {SkillEditorVisionModeHelper.BuildTokenUsageText(textForEstimate)}";
+        }
+
+        UpdatePreviewLabel(currentSkillContent);
+
+        modeRadio.SelectedItemChanged += _ =>
+        {
+            var previewText = previewView.Text?.ToString()?.Trim();
+            if (string.IsNullOrWhiteSpace(previewText)
+                || previewText.StartsWith("(Changes will", StringComparison.Ordinal)
+                || previewText.StartsWith("Generating", StringComparison.Ordinal)
+                || previewText.StartsWith("Error", StringComparison.Ordinal))
+                return;
+
+            previewView.Text = SkillEditorVisionModeHelper.ApplyModeToSkillContent(previewText, modeRadio);
+            UpdatePreviewLabel(previewView.Text?.ToString());
         };
 
         var generateBtn = new Button("Generate Changes");
@@ -509,6 +566,7 @@ public class FileDetailView
             }
 
             previewView.Text = "Generating skill changes...";
+            UpdatePreviewLabel(currentSkillContent);
 
             Task.Run(async () =>
             {
@@ -526,8 +584,10 @@ public class FileDetailView
                         "You will receive a current skill definition (in markdown with YAML frontmatter) and a user request. " +
                         "Modify the skill to incorporate the user's request. " +
                         "RULES:\n" +
-                        "- Preserve the YAML frontmatter (between --- markers) with name, description, documentTypes.\n" +
+                        "- Preserve the YAML frontmatter (between --- markers) with name, description, documentTypes, and optional version.\n" +
+                        "- Do NOT add any extra YAML keys beyond name, description, documentTypes, and optional version.\n" +
                         "- Keep existing fields unless the user explicitly asks to remove them.\n" +
+                        "- If the user wants to control image structured extraction, add or update a '## File Sentinel Options' section in the BODY, not the YAML.\n" +
                         "- Add new fields under the appropriate section (Required or Optional).\n" +
                         "- Use **field_name** format for field definitions.\n" +
                         "- Add Organization Hints if the user mentions file organization or folder structure.\n" +
@@ -553,12 +613,16 @@ public class FileDetailView
                                 if (firstNewline >= 0 && lastFence > firstNewline)
                                     updatedSkill = updatedSkill[(firstNewline + 1)..lastFence].Trim();
                             }
+                            updatedSkill = SkillEditorVisionModeHelper.ApplyModeToSkillContent(updatedSkill, modeRadio);
+                            updatedSkill = SkillFileFrontmatterSanitizer.Sanitize(updatedSkill);
                             previewView.Text = updatedSkill;
                             previewView.ReadOnly = false; // Allow user to fine-tune
+                            UpdatePreviewLabel(updatedSkill);
                         }
                         else
                         {
                             previewView.Text = $"Error: {result.Errors.First().Message}";
+                            UpdatePreviewLabel(currentSkillContent);
                         }
                     });
                 }
@@ -567,6 +631,7 @@ public class FileDetailView
                     App.MainLoop?.Invoke(() =>
                     {
                         previewView.Text = $"Error generating changes: {ex.Message}";
+                        UpdatePreviewLabel(currentSkillContent);
                     });
                 }
             });
@@ -581,6 +646,8 @@ public class FileDetailView
                 MessageBox.ErrorQuery("Error", "Generate changes first before saving.", "OK");
                 return;
             }
+            content = SkillFileFrontmatterSanitizer.Sanitize(
+                SkillEditorVisionModeHelper.ApplyModeToSkillContent(content, modeRadio));
 
             Task.Run(async () =>
             {
@@ -609,7 +676,7 @@ public class FileDetailView
         var cancelBtn = new Button("Cancel");
         cancelBtn.Clicked += () => App.RequestStop();
 
-        dialog.Add(helpLabel, inputLabel, inputView, previewLabel, previewView);
+        dialog.Add(helpLabel, modeLabel, modeRadio, modeHelpLabel, inputLabel, inputView, previewLabel, previewView);
         dialog.AddButton(generateBtn);
         dialog.AddButton(saveBtn);
         dialog.AddButton(cancelBtn);
@@ -658,80 +725,149 @@ public class FileDetailView
 
         Task.Run(async () =>
         {
-            string? skillContent = null;
+            try
+            {
+                string? skillContent;
+                using var scope = _services.CreateScope();
+                var skillRegistry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
+
+                skillContent = await skillRegistry.GetSkillFileContentsAsync(skillName);
+                if (string.IsNullOrEmpty(skillContent))
+                {
+                    skillContent = CreateSkillTemplate(skillName);
+                }
+
+                App.MainLoop?.Invoke(() =>
+                {
+                    var initialMode = SkillInstructionOptionsParser.ParseOptionsFromSkillFile(skillContent).StructuredVisionMode;
+
+                    var skillDialog = new Dialog($"Edit Skill: {skillName}")
+                    {
+                        Width = Dim.Fill(4),
+                        Height = Dim.Fill(4)
+                    };
+
+                    var helpLabel = new Label(
+                        "Edit the skill below to control how this document type is processed.\n" +
+                        "Organization Rules control folder structure. Required Fields control JSON extraction.")
+                    {
+                        X = 1, Y = 0
+                    };
+
+                    var modeLabel = new Label("Structured vision mode:") { X = 1, Y = 2 };
+                    var modeRadio = SkillEditorVisionModeHelper.CreateSelector(initialMode);
+                    modeRadio.X = 26;
+                    modeRadio.Y = 2;
+
+                    var budgetLabel = new Label(SkillEditorVisionModeHelper.BuildTokenUsageText(skillContent))
+                    {
+                        X = 1,
+                        Y = 4,
+                        Width = Dim.Fill(1)
+                    };
+
+                    var editor = new TextView
+                    {
+                        X = 0, Y = 6,
+                        Width = Dim.Fill(),
+                        Height = Dim.Fill(2),
+                        Text = skillContent,
+                        WordWrap = false
+                    };
+
+                    modeRadio.SelectedItemChanged += _ =>
+                    {
+                        var currentText = editor.Text?.ToString();
+                        if (string.IsNullOrWhiteSpace(currentText))
+                            return;
+
+                        editor.Text = SkillEditorVisionModeHelper.ApplyModeToSkillContent(currentText, modeRadio);
+                        budgetLabel.Text = SkillEditorVisionModeHelper.BuildTokenUsageText(editor.Text?.ToString());
+                    };
+
+                    editor.TextChanged += () =>
+                        budgetLabel.Text = SkillEditorVisionModeHelper.BuildTokenUsageText(editor.Text?.ToString());
+
+                    var saveSkillBtn = new Button("Save Skill");
+                    saveSkillBtn.Clicked += () =>
+                    {
+                        var content = editor.Text?.ToString();
+                        if (string.IsNullOrWhiteSpace(content)) return;
+
+                        var updatedContent = SkillFileFrontmatterSanitizer.Sanitize(
+                            SkillEditorVisionModeHelper.ApplyModeToSkillContent(content, modeRadio));
+
+                        Task.Run(async () =>
+                        {
+                            try
+                            {
+                                using var saveScope = _services.CreateScope();
+                                var skillRegistry = saveScope.ServiceProvider.GetRequiredService<ISkillRegistry>();
+                                await skillRegistry.SaveSkillAsync($"{skillName}.md", updatedContent);
+                                App.MainLoop?.Invoke(() =>
+                                {
+                                    MessageBox.Query("Skill Saved",
+                                        $"Skill '{skillName}' saved successfully.\n\nThe skill will be used for future processing of '{_file.DocumentType}' documents.",
+                                        "OK");
+                                    App.RequestStop();
+                                });
+                            }
+                            catch (Exception ex)
+                            {
+                                App.MainLoop?.Invoke(() =>
+                                {
+                                    MessageBox.ErrorQuery("Error", $"Failed to save skill:\n{ex.Message}", "OK");
+                                });
+                            }
+                        });
+                    };
+
+                    var cancelSkillBtn = new Button("Cancel");
+                    cancelSkillBtn.Clicked += () => App.RequestStop();
+
+                    skillDialog.Add(helpLabel, modeLabel, modeRadio, budgetLabel, editor);
+                    skillDialog.AddButton(saveSkillBtn);
+                    skillDialog.AddButton(cancelSkillBtn);
+                    App.Run(skillDialog);
+                });
+            }
+            catch (Exception ex)
+            {
+                ShowSkillOperationError("load", skillName, ex);
+            }
+        });
+    }
+
+    private bool TryLoadSkillContentForEditor(string skillName, out string? content)
+    {
+        try
+        {
             using var scope = _services.CreateScope();
             var skillRegistry = scope.ServiceProvider.GetRequiredService<ISkillRegistry>();
+            content = skillRegistry.GetSkillFileContentsAsync(skillName).GetAwaiter().GetResult();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            content = null;
+            ShowSkillOperationError("load", skillName, ex);
+            return false;
+        }
+    }
 
-            skillContent = await skillRegistry.GetSkillFileContentsAsync(skillName);
-            if (string.IsNullOrEmpty(skillContent))
-            {
-                skillContent = CreateSkillTemplate(skillName);
-            }
+    private void ShowSkillOperationError(string action, string skillName, Exception ex)
+    {
+        _logger.LogError(ex, "Failed to {Action} skill {SkillName}", action, skillName);
 
-            App.MainLoop?.Invoke(() =>
-            {
-                var skillDialog = new Dialog($"Edit Skill: {skillName}")
-                {
-                    Width = Dim.Fill(4),
-                    Height = Dim.Fill(4)
-                };
+        void ShowDialog()
+            => MessageBox.ErrorQuery("Error", $"Failed to {action} skill '{skillName}': {ex.Message}", "OK");
 
-                var helpLabel = new Label(
-                    "Edit the skill below to control how this document type is processed.\n" +
-                    "Organization Rules control folder structure. Required Fields control JSON extraction.")
-                {
-                    X = 1, Y = 0
-                };
+        if (App.MainLoop is not null)
+        {
+            App.MainLoop.Invoke(ShowDialog);
+            return;
+        }
 
-                var editor = new TextView
-                {
-                    X = 0, Y = 3,
-                    Width = Dim.Fill(),
-                    Height = Dim.Fill(2),
-                    Text = skillContent,
-                    WordWrap = false
-                };
-
-                var saveSkillBtn = new Button("Save Skill");
-                saveSkillBtn.Clicked += () =>
-                {
-                    var content = editor.Text?.ToString();
-                    if (string.IsNullOrWhiteSpace(content)) return;
-
-                    Task.Run(async () =>
-                    {
-                        try
-                        {
-                            // Backup old skill before overwriting
-                            var learning = scope.ServiceProvider.GetService<ILearningService>();
-
-                            await skillRegistry.SaveSkillAsync($"{skillName}.md", content);
-                            App.MainLoop?.Invoke(() =>
-                            {
-                                MessageBox.Query("Skill Saved",
-                                    $"Skill '{skillName}' saved successfully.\n\nThe skill will be used for future processing of '{_file.DocumentType}' documents.",
-                                    "OK");
-                                App.RequestStop();
-                            });
-                        }
-                        catch (Exception ex)
-                        {
-                            App.MainLoop?.Invoke(() =>
-                            {
-                                MessageBox.ErrorQuery("Error", $"Failed to save skill:\n{ex.Message}", "OK");
-                            });
-                        }
-                    });
-                };
-
-                var cancelSkillBtn = new Button("Cancel");
-                cancelSkillBtn.Clicked += () => App.RequestStop();
-
-                skillDialog.Add(helpLabel, editor);
-                skillDialog.AddButton(saveSkillBtn);
-                skillDialog.AddButton(cancelSkillBtn);
-                App.Run(skillDialog);
-            });
-        });
+        ShowDialog();
     }
 }

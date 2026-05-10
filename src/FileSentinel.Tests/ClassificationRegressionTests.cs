@@ -414,7 +414,7 @@ public class ClassificationPipelineRegressionTests
                 })));
 
             var pipeline = CreatePipeline(extractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Bill",
@@ -458,7 +458,7 @@ public class ClassificationPipelineRegressionTests
                 })));
 
             var pipeline = CreatePipeline(extractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Bill",
@@ -504,11 +504,126 @@ public class ClassificationPipelineRegressionTests
                 })));
 
             var pipeline = CreatePipeline(extractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Invoice",
                 because: "when Type is Unknown but DocumentType has a value, DocumentType should be used");
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public async Task ProcessFile_SparseImageText_DowngradesHallucinatedBillToPhoto()
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"test_sparse_photo_{Guid.NewGuid()}.jpg");
+        await File.WriteAllTextAsync(tempFile, "12345 67890 REF A1B2");
+
+        try
+        {
+            var extractor = Substitute.For<IContentExtractor>();
+            _detector.DetectAsync(tempFile, Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult((FileCategory.Image, "image/jpeg")));
+            extractor.SupportedCategory.Returns(FileCategory.Image);
+            extractor.ExtractAsync(tempFile, Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok("12345 67890 REF A1B2")));
+
+            _llm.GenerateJsonAsync<StructuredResult>(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<float>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(new StructuredResult
+                {
+                    Summary = "Photo with visible identifiers.",
+                    Tags = ["photo"],
+                    Json = JsonDocument.Parse("{}").RootElement
+                })));
+
+            _embedding.GenerateEmbeddingAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(new float[384])));
+
+            _repository.AddAsync(Arg.Any<ProcessedFile>(), Arg.Any<CancellationToken>())
+                .Returns(callInfo => Task.FromResult(callInfo.Arg<ProcessedFile>()));
+            _repository.UpdateAsync(Arg.Any<ProcessedFile>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok()));
+
+            _llm.GenerateJsonAsync<ClassificationResult>(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<float>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(new ClassificationResult
+                {
+                    Type = "Bill",
+                    Confidence = 0.95,
+                    Reasoning = "Contains numeric identifiers"
+                })));
+
+            var pipeline = CreatePipeline(extractor);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
+
+            result.IsSuccess.Should().BeTrue();
+            result.Value.DocumentType.Should().Be("Photo");
+            result.Value.ClassificationConfidence.Should().BeLessThanOrEqualTo(0.6);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public async Task ProcessFile_ShortTechnicalImageText_PreservesTechnicalClassification()
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"test_sparse_technical_{Guid.NewGuid()}.jpg");
+        var content = "CAP4.1 MOF MOCQ MOMA MOM MOT 2025/085";
+        await File.WriteAllTextAsync(tempFile, content);
+
+        try
+        {
+            var extractor = Substitute.For<IContentExtractor>();
+            _detector.DetectAsync(tempFile, Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult((FileCategory.Image, "image/jpeg")));
+            extractor.SupportedCategory.Returns(FileCategory.Image);
+            extractor.ExtractAsync(tempFile, Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(content)));
+
+            _llm.GenerateJsonAsync<StructuredResult>(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<float>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(new StructuredResult
+                {
+                    Summary = "Technical table fragment.",
+                    Tags = ["technical"],
+                    Json = JsonDocument.Parse("{}").RootElement
+                })));
+
+            _embedding.GenerateEmbeddingAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(new float[384])));
+
+            _repository.AddAsync(Arg.Any<ProcessedFile>(), Arg.Any<CancellationToken>())
+                .Returns(callInfo => Task.FromResult(callInfo.Arg<ProcessedFile>()));
+            _repository.UpdateAsync(Arg.Any<ProcessedFile>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok()));
+
+            _skillRegistry.GetLoadedSkillNames().Returns(["technical-processor"]);
+            _skillRegistry.GetSkillInfo("technical-processor")
+                .Returns(("Technical labor tables", (IReadOnlyList<string>)["Technical"]));
+            _skillRegistry.GetSkillNameForDocumentType("Technical").Returns("technical-processor");
+            _skillRegistry.GetSkillInstructionsAsync("technical-processor", Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<string?>("manual_labor_hours"));
+
+            _llm.GenerateJsonAsync<ClassificationResult>(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<float>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(Result.Ok(new ClassificationResult
+                {
+                    Type = "Technical",
+                    Confidence = 0.98,
+                    Reasoning = "Contains MO columns and CAP row labels"
+                })));
+
+            var pipeline = CreatePipeline(extractor);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
+
+            result.IsSuccess.Should().BeTrue();
+            result.Value.DocumentType.Should().Be("Technical");
         }
         finally
         {
@@ -552,7 +667,7 @@ public class ClassificationPipelineRegressionTests
             _skillRegistry.GetSkillNameForDocumentType("Bill").Returns("bill-processor");
 
             var pipeline = CreatePipeline(extractor);
-            await pipeline.ProcessFileAsync(tempFile);
+            await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             capturedPrompt.Should().NotBeNull();
 
@@ -611,7 +726,7 @@ public class ClassificationPipelineRegressionTests
             _skillRegistry.GetSkillNameForDocumentType("Bill").Returns("bill-processor");
 
             var pipeline = CreatePipeline(extractor);
-            await pipeline.ProcessFileAsync(tempFile);
+            await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             capturedPrompt.Should().NotBeNull();
             capturedPrompt.Should().NotContain("General classifier",
@@ -623,3 +738,5 @@ public class ClassificationPipelineRegressionTests
         }
     }
 }
+
+

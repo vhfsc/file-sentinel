@@ -8,6 +8,7 @@ using FileSentinel.Application.Interfaces;
 using FileSentinel.Infrastructure;
 using FileSentinel.Infrastructure.Processing;
 using FileSentinel.Infrastructure.Webhooks;
+using FileSentinel.Application.Queries;
 
 namespace FileSentinel.Tests;
 
@@ -103,6 +104,36 @@ public sealed class FileWatcherServiceStartupTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task StartWatching_SkipsTrackedUnchangedFilesDuringStartupScan()
+    {
+        var filePath = Path.Combine(_watchFolder, "existing.pdf");
+        await File.WriteAllTextAsync(filePath, "already processed");
+        var fileInfo = new FileInfo(filePath);
+
+        AppSettingsFile.WriteSections((WatcherOptions.Section, CreateWatcherOptions(_watchFolder)));
+
+        var snapshots = new[]
+        {
+            new TrackedFileSnapshot(filePath, fileInfo.Length, DateTime.UtcNow.AddMinutes(1))
+        };
+
+        var (service, webhookService) = CreateService(autoStartOnHostStart: false, CreateWatcherOptions(_watchFolder), snapshots);
+
+        try
+        {
+            await service.StartAsync(CancellationToken.None);
+            service.StartWatching();
+
+            service.QueuedCount.Should().Be(0);
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+            await webhookService.DisposeAsync();
+        }
+    }
+
     public void Dispose()
     {
         if (_originalAppSettings is null)
@@ -153,12 +184,23 @@ public sealed class FileWatcherServiceStartupTests : IDisposable
 
     private static (FileWatcherService Service, WebhookService WebhookService) CreateService(
         bool autoStartOnHostStart,
-        WatcherOptions watcherOptions)
+        WatcherOptions watcherOptions,
+        IReadOnlyList<TrackedFileSnapshot>? trackedFiles = null)
     {
         var scopeFactory = Substitute.For<IServiceScopeFactory>();
+        var scope = Substitute.For<IServiceScope>();
+        var serviceProvider = Substitute.For<IServiceProvider>();
         var loadMonitor = Substitute.For<ISystemLoadMonitor>();
+        var repository = Substitute.For<IProcessedFileRepository>();
         var webhookService = new WebhookService(Options.Create(new WebhookOptions()), NullLogger<WebhookService>.Instance);
         var optionsMonitor = new StaticOptionsMonitor<WatcherOptions>(watcherOptions);
+
+        repository.GetTrackedFileSnapshotsAsync(Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<TrackedFileSnapshot>>(trackedFiles ?? []));
+
+        serviceProvider.GetService(typeof(IProcessedFileRepository)).Returns(repository);
+        scope.ServiceProvider.Returns(serviceProvider);
+        scopeFactory.CreateScope().Returns(scope);
 
         var service = new FileWatcherService(
             scopeFactory,

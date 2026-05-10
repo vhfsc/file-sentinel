@@ -21,6 +21,8 @@
     <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="SkiaSharp" Version="3.119.2" />
+    <PackageReference Include="WolverineFx" Version="5.32.0" />
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" Version="5.32.0" />
     <PackageReference Include="YamlDotNet" Version="17.0.1" />
   </ItemGroup>
 

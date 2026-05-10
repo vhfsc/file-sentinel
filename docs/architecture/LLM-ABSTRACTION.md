@@ -1,7 +1,6 @@
 # File Sentinel — LLM Abstraction Layer (Provider-Agnostic)
 
-**Date:** 2026-04-12  
-**References:** ADR-017 (AI Integration), Microsoft.Extensions.AI
+**Date:** 2026-04-12
 
 ---
 

@@ -1,9 +1,11 @@
 using Terminal.Gui;
 using Microsoft.Extensions.DependencyInjection;
+using FileSentinel.Application.Interfaces;
 using FileSentinel.Application.Queries;
 using FileSentinel.Application.Processing;
 using FileSentinel.Domain;
 using FileSentinel.Infrastructure.Processing;
+using FileSentinel.Infrastructure.Skills;
 
 namespace FileSentinel.Console.Views;
 
@@ -289,8 +291,14 @@ public class DashboardView : View, IRefreshable, IDisposable
             return;
         }
 
-        watcher.EnqueueForReprocessing(sourcePath);
-        MessageBox.Query("Queued", $"File queued for reprocessing:\n{file.OriginalFileName}", "OK");
+        var preferredDocumentType = ReprocessDocumentTypeHelper.GetPreferredDocumentType(_services, file);
+        watcher.EnqueueForReprocessing(sourcePath, preferredDocumentType);
+
+        var queuedMessage = $"File queued for reprocessing:\n{file.OriginalFileName}";
+        if (!string.IsNullOrWhiteSpace(preferredDocumentType))
+            queuedMessage += $"\n\nReprocess will reuse the existing skill mapping for: {preferredDocumentType}";
+
+        MessageBox.Query("Queued", queuedMessage, "OK");
     }
 
     private void ShowCorrectionDialog(ProcessedFile file)
@@ -341,13 +349,15 @@ public class DashboardView : View, IRefreshable, IDisposable
                 {
                     using var scope = _services.CreateScope();
                     var repo = scope.ServiceProvider.GetRequiredService<IProcessedFileRepository>();
-                    await repo.CorrectClassificationAsync(file.Id, newType,
-                        $"User corrected from {file.DocumentType} to {newType}");
+                    var skillRegistry = scope.ServiceProvider.GetService<ISkillRegistry>();
+                    var canonicalType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(skillRegistry, newType) ?? newType;
+                    await repo.CorrectClassificationAsync(file.Id, canonicalType,
+                        $"User corrected from {file.DocumentType} to {canonicalType}");
 
                     Terminal.Gui.Application.MainLoop?.Invoke(() =>
                     {
                         MessageBox.Query("Correction Saved",
-                            $"Classification updated:\n{file.DocumentType} → {newType}\n\nSkill learning will use this correction.", "OK");
+                            $"Classification updated:\n{file.DocumentType} → {canonicalType}\n\nSkill learning will use this correction.", "OK");
                         Refresh();
                     });
                 });

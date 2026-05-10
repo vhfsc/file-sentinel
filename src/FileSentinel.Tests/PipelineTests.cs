@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Reflection;
 using System.Text.Json.Serialization;
 using FluentAssertions;
 using FluentResults;
@@ -14,6 +15,7 @@ using FileSentinel.Infrastructure.Llm;
 using FileSentinel.Infrastructure.Processing;
 using FileSentinel.Infrastructure.Processing.Extractors;
 using FileSentinel.Infrastructure.Rag;
+using FileSentinel.Infrastructure.Skills;
 
 namespace FileSentinel.Tests;
 
@@ -302,7 +304,7 @@ public class PipelineProcessingTests
             var pipeline = CreatePipeline(textExtractor);
 
             // Act
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             // Assert
             result.IsSuccess.Should().BeTrue();
@@ -353,7 +355,7 @@ public class PipelineProcessingTests
                 .Returns(Task.FromResult(Result.Ok()));
 
             var pipeline = CreatePipeline(textExtractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             // Should default to Unknown, NOT Invoice
             result.IsSuccess.Should().BeTrue();
@@ -419,7 +421,7 @@ public class PipelineProcessingTests
                 .Returns(Task.FromResult(Result.Ok()));
 
             var pipeline = CreatePipeline(textExtractor);
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             result.Value.DocumentType.Should().Be("Bill");
@@ -434,6 +436,34 @@ public class PipelineProcessingTests
     }
 
     [Fact]
+    public async Task ClassifyDocumentAsync_ForceReprocessWithPreferredType_UsesExistingMappedSkill()
+    {
+        _skillRegistry.GetSkillNameForDocumentType("Bill").Returns("bill-processor");
+
+        var pipeline = CreatePipeline();
+        var state = new FileSentinel.Application.Processing.FileProcessingState
+        {
+            FilePath = "test.txt",
+            FileName = "test.txt",
+            ExtractedText = "utility bill content",
+            ForceReprocess = true,
+            PreferredDocumentType = "Bill"
+        };
+
+        var result = await pipeline.ClassifyDocumentAsync(state, CancellationToken.None);
+
+        result.Type.Should().Be("Bill");
+        result.Confidence.Should().Be(1.0);
+        state.DocumentType.Should().Be("Bill");
+        state.SkillName.Should().Be("bill-processor");
+        await _llm.DidNotReceive().GenerateJsonAsync<ClassificationResult>(
+            Arg.Any<string>(),
+            Arg.Any<string>(),
+            Arg.Any<float>(),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task ProcessFile_UnsupportedFileType_ReturnsFailure()
     {
         var tempFile = Path.Combine(Path.GetTempPath(), $"test_unknown_{Guid.NewGuid()}.xyz");
@@ -445,7 +475,7 @@ public class PipelineProcessingTests
                 .Returns(Task.FromResult((FileCategory.Unknown, "application/octet-stream")));
 
             var pipeline = CreatePipeline();
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsFailed.Should().BeTrue();
             result.Errors.First().Message.Should().Contain("Unsupported");
@@ -501,7 +531,7 @@ public class PipelineProcessingTests
             var stateChanges = new List<ProcessingStatus>();
             pipeline.OnStateChanged += state => stateChanges.Add(state.Status);
 
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             stateChanges.Should().Contain(ProcessingStatus.Detecting);
@@ -631,6 +661,32 @@ public class LlmServiceJsonTests
     }
 
     [Fact]
+    public async Task GenerateJsonAsync_WithTrailingJunkAfterValidJson_ExtractsBalancedPayload()
+    {
+        var chatClient = Substitute.For<Microsoft.Extensions.AI.IChatClient>();
+
+        var responseMessage = new Microsoft.Extensions.AI.ChatMessage(
+            Microsoft.Extensions.AI.ChatRole.Assistant,
+            "{\"summary\":\"Technical labor table\",\"tags\":[\"technical\"],\"json\":{\"project_number\":null,\"work_tasks\":[]}}\" trailing junk");
+
+        var chatResponse = new Microsoft.Extensions.AI.ChatResponse(responseMessage);
+
+        chatClient.GetResponseAsync(
+                Arg.Any<IList<Microsoft.Extensions.AI.ChatMessage>>(),
+                Arg.Any<Microsoft.Extensions.AI.ChatOptions>(),
+                Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(chatResponse));
+
+        var service = new MeaiLlmService(chatClient, null, NullLogger<MeaiLlmService>.Instance);
+        var result = await service.GenerateJsonAsync<StructuredResult>(
+            "Extract structured data", "Technical table OCR", 0.2f);
+
+        result.IsSuccess.Should().BeTrue();
+        result.Value.Summary.Should().Be("Technical labor table");
+        result.Value.Json.ValueKind.Should().Be(JsonValueKind.Object);
+    }
+
+    [Fact]
     public async Task GenerateJsonAsync_WithThinkAndMarkdown_HandlesCombo()
     {
         var chatClient = Substitute.For<Microsoft.Extensions.AI.IChatClient>();
@@ -734,7 +790,7 @@ public class DuplicateDetectionTests
                 watcherOptions, new WatcherRuntimeState(), Options.Create(new ProcessingOptions()),
                 new PipelineMetrics(), NullLogger<FileProcessingPipeline>.Instance);
 
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsFailed.Should().BeTrue();
             result.Errors.First().Message.Should().Contain("Duplicate");
@@ -814,7 +870,7 @@ public class DefaultTagGenerationTests
                 new PipelineMetrics(),
                 NullLogger<FileProcessingPipeline>.Instance);
 
-            var result = await pipeline.ProcessFileAsync(tempFile);
+            var result = await pipeline.Handle(new FileSentinel.Application.Features.FileProcessing.Commands.ProcessFileCommand(tempFile), default);
 
             result.IsSuccess.Should().BeTrue();
             // Should have default tags even though structured extraction failed
@@ -1078,6 +1134,285 @@ public class VisionRepetitionTruncationTests
         MeaiLlmService.TruncateRepetition("").Should().Be("");
         MeaiLlmService.TruncateRepetition(null!).Should().BeNull();
     }
+
+    [Fact]
+    public void DetectsAndTruncatesLongRepeatedNumericTokenRuns()
+    {
+        var repeatedOnes = string.Join(' ', Enumerable.Repeat("1", 80));
+        var text = new string('x', 520) + "\nCAP1.1 - ESTRUTURA " + repeatedOnes + "\nFooter";
+
+        var result = MeaiLlmService.TruncateRepetition(text);
+
+        result.Should().Contain("[... repetitive token truncated ...]");
+        result.Split(' ').Count(token => token == "1").Should().BeLessThan(20);
+    }
+}
+
+public class StructuredVisionContractTests
+{
+    [Fact]
+    public void LayoutRules_IncludeGenericPositioningHintsForNestedArrayFields()
+    {
+        var skillInstructions = """
+            ## Required Fields
+            - **qa_pairs**: Array of objects
+              - **q**: Question text
+              - **a**: Answer text
+            """;
+
+        var rules = InvokePrivate<string>(
+            "BuildStructuredVisionLayoutRules",
+            skillInstructions,
+            new SkillInstructionOptions(StructuredVisionMode.Force, LayoutSensitive: true));
+
+        rules.Should().Contain("fixed visual structures");
+        rules.Should().Contain("keep each visible row or repeated block together");
+        rules.Should().Contain("Do not shift values across sibling fields");
+    }
+
+    [Fact]
+    public void NormalizeStructuredResultForSkill_SingleRequiredArray_AdoptsCommonResultWrapper()
+    {
+        var skillInstructions = """
+            ## Required Fields
+            - **qa_pairs**: Array of objects
+              - **q**: Question text
+              - **a**: Answer text
+            """;
+
+        var result = new StructuredResult
+        {
+            Summary = "FAQ document",
+            Tags = ["faq"],
+            Json = JsonSerializer.SerializeToElement(new
+            {
+                Result = new object[]
+                {
+                    new
+                    {
+                        q = "Question 1",
+                        a = "Answer 1"
+                    }
+                }
+            })
+        };
+
+        var normalized = InvokePrivate<StructuredResult>(
+            "NormalizeStructuredResultForSkill",
+            result,
+            skillInstructions);
+
+        var root = JsonDocument.Parse(JsonSerializer.Serialize(normalized.Json)).RootElement;
+        root.TryGetProperty("Result", out _).Should().BeFalse();
+        root.GetProperty("qa_pairs").GetArrayLength().Should().Be(1);
+        root.GetProperty("qa_pairs")[0].GetProperty("q").GetString().Should().Be("Question 1");
+    }
+
+    [Fact]
+    public void IsStructuredResultCompleteForSkill_RequiredNestedFieldsMustBePresent()
+    {
+        var skillInstructions = """
+            ## Required Fields
+            - **qa_pairs**: Array of objects
+              - **q**: Question text
+              - **a**: Answer text
+            """;
+
+        var incomplete = new StructuredResult
+        {
+            Summary = "FAQ",
+            Tags = ["faq"],
+            Json = JsonSerializer.SerializeToElement(new
+            {
+                qa_pairs = new object[]
+                {
+                    new
+                    {
+                        q = "Question only"
+                    }
+                }
+            })
+        };
+
+        var isComplete = InvokePrivate<bool>(
+            "IsStructuredResultCompleteForSkill",
+            incomplete,
+            skillInstructions);
+
+        isComplete.Should().BeFalse();
+    }
+
+    [Fact]
+    public void IsStructuredResultCompleteForSkill_AllowsNullRequiredScalarWhenSchemaPropertyIsPresent()
+    {
+        var skillInstructions = """
+            ## Required Fields
+            - **project_number**: Project identifier
+            - **work_tasks**: Array of objects
+              - **work**: Task label
+            """;
+
+        var structured = new StructuredResult
+        {
+            Summary = "Technical table",
+            Tags = ["technical"],
+            Json = JsonSerializer.SerializeToElement(new
+            {
+                project_number = (string?)null,
+                work_tasks = new object[]
+                {
+                    new
+                    {
+                        work = "TASK A"
+                    }
+                }
+            })
+        };
+
+        var isComplete = InvokePrivate<bool>(
+            "IsStructuredResultCompleteForSkill",
+            structured,
+            skillInstructions);
+
+        isComplete.Should().BeTrue();
+    }
+
+        [Fact]
+        public void TryExtractStructuredFromTextPattern_RebuildsRepeatedRowsFromContract()
+        {
+                var skillInstructions = """
+                        ## Required Fields
+                        - **project_number**: Project identifier
+                        - **work_tasks**: Array of objects
+                            - **work**: Task label
+                            - **manual_labor_hours**: Hour buckets
+
+                        ## Extraction Examples
+                        ```json
+                        {
+                            "json": {
+                                "project_number": null,
+                                "work_tasks": [
+                                    {
+                                        "work": "TASK A",
+                                        "manual_labor_hours": {
+                                            "MOF": 0,
+                                            "MOCQ": 0,
+                                            "MOMA": 0,
+                                            "MOM": 0,
+                                            "MOT": 0
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                        ```
+                        """;
+
+                var contract = SkillExtractionContractParser.Parse(skillInstructions);
+
+                var result = InvokePrivate<Result<StructuredResult>>(
+                        "TryExtractStructuredFromTextPattern",
+                        "TASK A\n3\nφ\n11\n103\n1\nTASK B\n2\n2\n4\nφ\n1.85",
+                        "Technical",
+                        contract);
+
+                result.IsSuccess.Should().BeTrue();
+
+                var root = JsonDocument.Parse(result.Value.Json.GetRawText()).RootElement;
+                root.GetProperty("project_number").ValueKind.Should().Be(JsonValueKind.Null);
+                var workTasks = root.GetProperty("work_tasks");
+                workTasks.GetArrayLength().Should().Be(2);
+                workTasks[0].GetProperty("work").GetString().Should().Be("TASK A");
+                workTasks[0].GetProperty("manual_labor_hours").GetProperty("MOF").GetDouble().Should().Be(3);
+                workTasks[0].GetProperty("manual_labor_hours").GetProperty("MOCQ").GetDouble().Should().Be(0);
+                workTasks[0].GetProperty("manual_labor_hours").GetProperty("MOMA").GetDouble().Should().Be(11);
+                workTasks[0].GetProperty("manual_labor_hours").GetProperty("MOM").GetDouble().Should().Be(103);
+                workTasks[0].GetProperty("manual_labor_hours").GetProperty("MOT").GetDouble().Should().Be(1);
+        }
+
+            [Fact]
+            public void TryExtractStructuredFromTextPattern_TechnicalSkillFile_RebuildsUnnamed3Shape()
+            {
+                var technicalSkillPath = Path.GetFullPath(Path.Combine(
+                    AppContext.BaseDirectory,
+                    "..", "..", "..", "..",
+                    "FileSentinel.Console",
+                    "skills",
+                    "technical-processor.md"));
+
+                var contract = SkillExtractionContractParser.Parse(File.ReadAllText(technicalSkillPath));
+
+                var result = InvokePrivate<Result<StructuredResult>>(
+                    "TryExtractStructuredFromTextPattern",
+                    "TASK A\n3\nφ\n11\n103\n1\nTASK B\n2\n2\n4\nφ\n1.85",
+                    "Technical",
+                    contract);
+
+                result.IsSuccess.Should().BeTrue();
+                JsonDocument.Parse(result.Value.Json.GetRawText())
+                    .RootElement
+                    .GetProperty("work_tasks")
+                    .GetArrayLength()
+                    .Should().Be(2);
+            }
+
+    [Fact]
+    public void IsStructuredResultUsableForSkill_GenericSkillAcceptsSummaryAndTags()
+    {
+        var genericResult = new StructuredResult
+        {
+            Summary = "Photo of a shelf with bottles.",
+            Tags = ["photo", "inventory"],
+            Json = JsonSerializer.SerializeToElement(new { })
+        };
+
+        var isUsable = InvokePrivate<bool>(
+            "IsStructuredResultUsableForSkill",
+            genericResult,
+            string.Empty);
+
+        isUsable.Should().BeTrue();
+    }
+
+    private static T InvokePrivate<T>(string methodName, params object[] args)
+    {
+        var method = typeof(FileProcessingPipeline)
+            .GetMethods(BindingFlags.NonPublic | BindingFlags.Static)
+            .SingleOrDefault(candidate => candidate.Name == methodName && ParametersMatch(candidate.GetParameters(), args));
+
+        method.Should().NotBeNull();
+
+        var result = method!.Invoke(null, args);
+        result.Should().BeOfType<T>();
+        return (T)result!;
+    }
+
+    private static bool ParametersMatch(ParameterInfo[] parameters, object[] args)
+    {
+        if (parameters.Length != args.Length)
+            return false;
+
+        for (var index = 0; index < parameters.Length; index++)
+        {
+            var argument = args[index];
+            if (argument is null)
+            {
+                if (parameters[index].ParameterType.IsValueType
+                    && Nullable.GetUnderlyingType(parameters[index].ParameterType) is null)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (!parameters[index].ParameterType.IsInstanceOfType(argument))
+                return false;
+        }
+
+        return true;
+    }
 }
 
 public class ChunkTextTests
@@ -1170,3 +1505,7 @@ public class ChunkTextTests
             combined.Should().Contain($"Item-{i:D3}", $"Item {i} should appear in some chunk");
     }
 }
+
+
+
+

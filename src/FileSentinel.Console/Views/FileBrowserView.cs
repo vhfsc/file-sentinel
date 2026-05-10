@@ -161,8 +161,14 @@ public class FileBrowserView : View, IRefreshable
             return;
         }
 
-        watcher.EnqueueForReprocessing(sourcePath);
-        MessageBox.Query("Queued", $"File queued for reprocessing:\n{file.OriginalFileName}", "OK");
+        var preferredDocumentType = ReprocessDocumentTypeHelper.GetPreferredDocumentType(_services, file);
+        watcher.EnqueueForReprocessing(sourcePath, preferredDocumentType);
+
+        var queuedMessage = $"File queued for reprocessing:\n{file.OriginalFileName}";
+        if (!string.IsNullOrWhiteSpace(preferredDocumentType))
+            queuedMessage += $"\n\nReprocess will reuse the existing skill mapping for: {preferredDocumentType}";
+
+        MessageBox.Query("Queued", queuedMessage, "OK");
         Refresh();
     }
 
@@ -197,11 +203,13 @@ public class FileBrowserView : View, IRefreshable
                 {
                     using var scope = _services.CreateScope();
                     var repo = scope.ServiceProvider.GetRequiredService<IProcessedFileRepository>();
-                    await repo.CorrectClassificationAsync(file.Id, newType,
-                        $"User corrected from {file.DocumentType} to {newType}");
+                    var skillRegistry = scope.ServiceProvider.GetService<ISkillRegistry>();
+                    var canonicalType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(skillRegistry, newType) ?? newType;
+                    await repo.CorrectClassificationAsync(file.Id, canonicalType,
+                        $"User corrected from {file.DocumentType} to {canonicalType}");
                     Terminal.Gui.Application.MainLoop.Invoke(() =>
                     {
-                        MessageBox.Query("Saved", $"{file.DocumentType} → {newType}", "OK");
+                        MessageBox.Query("Saved", $"{file.DocumentType} → {canonicalType}", "OK");
                         Refresh();
                     });
                 });
@@ -394,17 +402,27 @@ public class FileBrowserView : View, IRefreshable
         var saveBtn = new Button("Save Skill");
         saveBtn.Clicked += () =>
         {
-            var finalContent = editor.Text?.ToString() ?? content;
+            var finalContent = SkillFileFrontmatterSanitizer.Sanitize(editor.Text?.ToString() ?? content);
             var fileName = $"{docType.ToLowerInvariant().Replace(" ", "-")}-processor.md";
 
             Task.Run(async () =>
             {
-                await skillRegistry.SaveSkillAsync(fileName, finalContent);
-                Terminal.Gui.Application.MainLoop.Invoke(() =>
+                try
                 {
-                    MessageBox.Query("Saved", $"Skill saved as {fileName}\nIt will be used for future {docType} documents.", "OK");
-                    Terminal.Gui.Application.RequestStop();
-                });
+                    await skillRegistry.SaveSkillAsync(fileName, finalContent);
+                    Terminal.Gui.Application.MainLoop.Invoke(() =>
+                    {
+                        MessageBox.Query("Saved", $"Skill saved as {fileName}\nIt will be used for future {docType} documents.", "OK");
+                        Terminal.Gui.Application.RequestStop();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Terminal.Gui.Application.MainLoop.Invoke(() =>
+                    {
+                        MessageBox.ErrorQuery("Error", $"Failed to save skill '{fileName}': {ex.Message}", "OK");
+                    });
+                }
             });
         };
 

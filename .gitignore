@@ -25,6 +25,7 @@ bld/
 [Oo]bj/
 [Ll]og/
 [Ll]ogs/
+temp_build_console/
 
 # NuGet
 *.nupkg

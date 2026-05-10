@@ -1009,6 +1009,18 @@ public class RagQueryHandler
 
             var queryLower = userQuery.ToLowerInvariant();
 
+            if (IsFaqCountQuery(queryLower))
+            {
+                var totalQuestions = jsonDoc.RootElement.TryGetProperty("total_questions", out var totalProp)
+                    && totalProp.TryGetInt32(out var total)
+                        ? total
+                        : pairs.GetArrayLength();
+
+                return queryLower.Contains("pergunta", StringComparison.Ordinal)
+                    ? $"O documento contém {totalQuestions} perguntas."
+                    : $"The document contains {totalQuestions} question-answer pairs.";
+            }
+
             // Check if user is asking by Q number
             var numberMatch = System.Text.RegularExpressions.Regex.Match(
                 queryLower, @"(?:pergunta|question|q|número|numero|n[.º]?)\s*(\d+)");
@@ -1057,6 +1069,15 @@ public class RagQueryHandler
             return null;
         }
     }
+
+    private static bool IsFaqCountQuery(string queryLower)
+        => queryLower.Contains("how many questions", StringComparison.Ordinal)
+           || queryLower.Contains("number of questions", StringComparison.Ordinal)
+           || queryLower.Contains("total questions", StringComparison.Ordinal)
+           || queryLower.Contains("quantas perguntas", StringComparison.Ordinal)
+           || queryLower.Contains("número de perguntas", StringComparison.Ordinal)
+           || queryLower.Contains("numero de perguntas", StringComparison.Ordinal)
+           || queryLower.Contains("total de perguntas", StringComparison.Ordinal);
 
     /// <summary>
     /// Score Q&A pairs by relevance to the user query and select the top N.

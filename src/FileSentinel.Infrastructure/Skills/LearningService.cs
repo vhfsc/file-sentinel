@@ -76,7 +76,9 @@ public class LearningService : ILearningService
     {
         if (string.IsNullOrEmpty(structuredJson) || structuredJson == "{}") return;
 
-        var skillName = _skillRegistry.GetSkillNameForDocumentType(documentType);
+        var effectiveDocumentType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(_skillRegistry, documentType)
+            ?? documentType;
+        var skillName = _skillRegistry.GetSkillNameForDocumentType(effectiveDocumentType);
         if (skillName is null) return; // Only enhance existing skills
 
         var instructions = await _skillRegistry.GetSkillInstructionsAsync(skillName, ct);
@@ -97,17 +99,22 @@ public class LearningService : ILearningService
     public async Task<List<string>> SuggestImprovedTagsAsync(
         ProcessedFile file, CancellationToken ct = default)
     {
-        var skillName = _skillRegistry.GetSkillNameForDocumentType(file.DocumentType);
+        var effectiveDocumentType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(_skillRegistry, file.DocumentType)
+            ?? file.DocumentType;
+        var skillName = _skillRegistry.GetSkillNameForDocumentType(effectiveDocumentType);
         var skillInstructions = skillName is not null
             ? await _skillRegistry.GetSkillInstructionsAsync(skillName, ct)
             : null;
+        var documentTypeLabel = string.Equals(effectiveDocumentType, file.DocumentType, StringComparison.OrdinalIgnoreCase)
+            ? file.DocumentType
+            : $"{file.DocumentType} (mapped skill type: {effectiveDocumentType})";
 
         var currentTags = string.Join(", ", file.Tags.Select(t => t.Name));
 
         var prompt = $"""
             You are a document tagging expert. Given a processed document, suggest improved tags.
 
-            Document Type: {file.DocumentType}
+            Document Type: {documentTypeLabel}
             Current Tags: {currentTags}
             Summary: {file.Summary}
             Structured Data: {file.StructuredDataJson}
@@ -153,15 +160,28 @@ public class LearningService : ILearningService
     private async Task GenerateOrUpdateSkillAsync(
         string docType, List<ClassificationCorrection> corrections, CancellationToken ct)
     {
+        var canonicalType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(_skillRegistry, docType);
+        if (!string.IsNullOrWhiteSpace(canonicalType))
+        {
+            _logger.LogInformation(
+                "Skipping automatic skill regeneration for corrected type {Type} because it matches existing document type {CanonicalType}.",
+                docType,
+                canonicalType);
+            return;
+        }
+
         var skillName = _skillRegistry.GetSkillNameForDocumentType(docType);
         var existingInstructions = skillName is not null
             ? await _skillRegistry.GetSkillInstructionsAsync(skillName, ct)
             : null;
 
-        // Back up existing skill before overwriting (versioning)
         if (existingInstructions is not null && skillName is not null)
         {
-            await BackupSkillAsync(skillName, ct);
+            _logger.LogInformation(
+                "Skipping automatic skill regeneration for corrected type {Type} because skill {Skill} already exists. Existing mapped skills must be edited explicitly.",
+                docType,
+                skillName);
+            return;
         }
 
         // Get example files for this type to understand patterns — include full structured data
@@ -493,9 +513,15 @@ public class LearningService : ILearningService
         var docType = processedFile.DocumentType;
         if (string.IsNullOrEmpty(docType) || docType == "Unknown") return false;
 
-        // Don't overwrite existing skills
-        var existingSkill = _skillRegistry.GetSkillNameForDocumentType(docType);
-        if (existingSkill is not null) return false;
+        var canonicalType = SkillDocumentTypeResolver.ResolveCanonicalDocumentType(_skillRegistry, docType);
+        if (!string.IsNullOrWhiteSpace(canonicalType))
+        {
+            _logger.LogInformation(
+                "Skipping auto-create for document type {Type} because it matches existing document type {CanonicalType}.",
+                docType,
+                canonicalType);
+            return false;
+        }
 
         _logger.LogInformation("Auto-creating skill for new document type '{Type}' from {File}",
             docType, processedFile.OriginalFileName);
@@ -639,55 +665,5 @@ public class LearningService : ILearningService
     /// Moves any extra content to the markdown body where it belongs.
     /// </summary>
     private static string SanitizeSkillFrontmatter(string content)
-    {
-        if (!content.StartsWith("---")) return content;
-
-        var endMarker = content.IndexOf("---", 3);
-        if (endMarker < 0) return content;
-
-        var yaml = content[3..endMarker].Trim();
-        var body = content[(endMarker + 3)..].Trim();
-
-        var allowedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "name", "description", "documenttypes", "version" };
-
-        var cleanedLines = new List<string>();
-        var insideAllowedList = false;
-
-        foreach (var line in yaml.Split('\n'))
-        {
-            var trimmed = line.TrimStart();
-
-            // YAML list item under an allowed key
-            if (trimmed.StartsWith("- ") && insideAllowedList)
-            {
-                cleanedLines.Add(line);
-                continue;
-            }
-
-            // Check if this is a top-level key
-            var colonIdx = trimmed.IndexOf(':');
-            if (colonIdx > 0 && !trimmed.StartsWith('-'))
-            {
-                var key = trimmed[..colonIdx].Trim();
-                if (allowedKeys.Contains(key))
-                {
-                    insideAllowedList = true;
-                    cleanedLines.Add(line);
-                }
-                else
-                {
-                    insideAllowedList = false;
-                }
-            }
-            else if (string.IsNullOrWhiteSpace(trimmed))
-            {
-                // Blank line in YAML
-                cleanedLines.Add(line);
-            }
-        }
-
-        var cleanYaml = string.Join("\n", cleanedLines).Trim();
-        return $"---\n{cleanYaml}\n---\n\n{body}";
-    }
+        => SkillFileFrontmatterSanitizer.Sanitize(content);
 }

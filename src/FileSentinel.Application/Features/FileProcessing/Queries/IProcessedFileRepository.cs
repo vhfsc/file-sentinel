@@ -7,6 +7,7 @@ public interface IProcessedFileRepository
 {
     Task<ProcessedFile?> GetByIdAsync(Guid id, CancellationToken ct = default);
     Task<ProcessedFile?> GetByHashAsync(string fileHash, CancellationToken ct = default);
+    Task<IReadOnlyList<TrackedFileSnapshot>> GetTrackedFileSnapshotsAsync(CancellationToken ct = default);
     Task<IReadOnlyList<ProcessedFile>> GetRecentAsync(int count = 50, CancellationToken ct = default);
     Task<IReadOnlyList<ProcessedFile>> SearchAsync(string query, CancellationToken ct = default);
     Task<IReadOnlyList<ProcessedFile>> GetByTagAsync(string tag, CancellationToken ct = default);
@@ -23,6 +24,11 @@ public interface IProcessedFileRepository
     Task<IReadOnlyList<string>> GetAllTagNamesAsync(CancellationToken ct = default);
     Task<IReadOnlyList<ProcessedFile>> FindByFileNameAsync(string fileName, CancellationToken ct = default);
 }
+
+public record TrackedFileSnapshot(
+    string OriginalFilePath,
+    long FileSizeBytes,
+    DateTime? ProcessedAt);
 
 public record DashboardStats(
     int TotalProcessed,

@@ -1311,6 +1311,33 @@ public class DirectQALookupTests
     }
 
     [Fact]
+    public void TryDirectQALookup_CountQuery_UsesTotalQuestions()
+    {
+        var json = BuildFaqJson();
+        var result = RagQueryHandler.TryDirectQALookup(json, "how many questions are there in this pdf?");
+
+        result.Should().Be("The document contains 53 question-answer pairs.");
+    }
+
+    [Fact]
+    public void TryDirectQALookup_CountQuery_FallsBackToPairCount()
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            qa_pairs = new[]
+            {
+                new { q = "Pergunta 1?", a = "Resposta 1.", page = 1 },
+                new { q = "Pergunta 2?", a = "Resposta 2.", page = 1 },
+                new { q = "Pergunta 3?", a = "Resposta 3.", page = 1 }
+            }
+        });
+
+        var result = RagQueryHandler.TryDirectQALookup(json, "quantas perguntas existem?");
+
+        result.Should().Be("O documento contém 3 perguntas.");
+    }
+
+    [Fact]
     public void TryDirectQALookup_OutOfRange_ReturnsNull()
     {
         var json = BuildFaqJson();

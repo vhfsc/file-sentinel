@@ -772,6 +772,50 @@ SQLite auto-migration via `db.Database.MigrateAsync()` in Program.cs. If using a
 
 ---
 
+## Session 16 — Chat Focus Freeze, Review Notes, and Image Workflow Capture
+**Date:** 2026-04-26
+
+### Requests
+1. Keep explicit chat file references frozen for the active chat and make them visible in the UI
+2. Preserve the README/file-reference review findings in documentation for a later cleanup pass
+3. Capture the image/table structured-vision workflow idea in architecture documentation
+
+### Root Causes Diagnosed
+- **Follow-up source drift in chat** — The backend can carry forward prior `@file:` targets, but that behavior is heuristic and bounded by conversation lookback rules. The TUI had no persistent focus state or visible reference bar, so users could not tell when file scope had been lost.
+- **Documentation review findings were conversational only** — The README/architecture drift analysis was not yet recorded in a durable repo document.
+- **Image/table extraction workflow idea was not documented** — The repo had no architectural note explaining the need for skill-directed, second-pass vision extraction for layout-sensitive images.
+
+### Changes Made
+
+#### Feature 1 — Frozen Chat Focus in the TUI
+- **File**: `FileSentinel.Console/Views/ChatView.cs`
+  - Added a persistent focus line below the chat transcript
+  - Explicit `@file:` and `#tag` targets now become frozen chat focus for the current chat session
+  - Follow-up queries without explicit targets now reuse the frozen focus automatically
+  - Added `Clear Focus` UI action to return to generic retrieval without starting a new chat
+  - Added `Recent context` display for generic searches so users can see which files the system most recently used
+
+#### Documentation 1 — README Review Pass Record
+- **File**: `docs/README-REVIEW-PASS-2026-04-26.md` (NEW)
+  - Captures the current README/doc drift findings without mixing them into code changes
+  - Lists concrete mismatches in the root README, `src/README.md`, and older architecture/planning docs
+  - Includes a recommended cleanup order for a later documentation pass
+
+#### Documentation 2 — Image Structured Vision Workflow
+- **File**: `docs/architecture/IMAGE-STRUCTURED-VISION-WORKFLOW.md` (NEW)
+  - Documents the problem where OCR text loses table geometry for image-first documents
+  - Captures the proposed workflow: `image -> OCR/vision extract -> classify -> skill + original image via vision -> structured JSON`
+  - Recommends a skill-body option instead of expanding YAML frontmatter
+  - Records guardrails and future implementation notes
+
+### Build Status
+- `dotnet build src/FileSentinel.Console/FileSentinel.Console.csproj` succeeded
+- 2 warnings remain outside this change slice:
+  - `SpreadsheetContentExtractor.cs` CS8602
+  - `FileWatcherService.cs` CS8602
+
+---
+
 <!-- TEMPLATE FOR FUTURE SESSIONS
 ## Session N — Title
 **Date:** YYYY-MM-DD

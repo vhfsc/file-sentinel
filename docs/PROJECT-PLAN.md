@@ -90,17 +90,17 @@ The system is **completely LLM-agnostic** — users can configure OpenAI-compati
 | **LLM Provider: Embedded** | LlamaSharp | No external dependencies, model download built-in |
 | **Console UI** | Terminal.Gui (v2) | Cross-platform TUI, mouse support, theming, complex layouts |
 | **CQRS/Messaging** | Wolverine | Sagas, message routing, handler pipeline |
-| **Validation** | FluentValidation | Two-tier validation per ADR-003 |
-| **Result Pattern** | FluentResults | `Result<T>` everywhere per ADR-002 |
+| **Validation** | FluentValidation | Two-tier validation |
+| **Result Pattern** | FluentResults | `Result<T>` everywhere |
 | **SQL Database** | SQLite (Microsoft.Data.Sqlite) | Zero-config, cross-platform, embedded |
 | **Vector Database** | SQLite + sqlite-vec | Embedded vector search, no external service |
 | **ORM** | EF Core (SQLite provider) | Migrations, typed queries, familiar API |
 | **PDF Reading** | PdfPig | Pure .NET, no native dependencies |
 | **Image Processing** | SkiaSharp | Cross-platform image loading and resizing |
 | **DOCX Reading** | DocumentFormat.OpenXml | Microsoft's official SDK |
-| **Logging** | Serilog | Structured logging per ADR-007 |
-| **Configuration** | IOptions\<T\> + DataAnnotations | Validated config per ADR-023 |
-| **Testing** | xUnit + NSubstitute + FluentAssertions | Per ADR-018 |
+| **Logging** | Serilog | Structured logging |
+| **Configuration** | IOptions\<T\> + DataAnnotations | Validated config |
+| **Testing** | xUnit + NSubstitute + FluentAssertions | |
 | **Background Service** | Microsoft.Extensions.Hosting | `BackgroundService` / `IHostedService` |
 
 ---
@@ -228,7 +228,7 @@ src/
 │   │       ├── WatcherOptions.cs
 │   │       └── RagOptions.cs
 │   │
-│   └── Skills/                             # SKILL.md files per ADR-015
+│   └── Skills/                             # SKILL.md files
 │       ├── pdf-invoice-processor/
 │       │   └── SKILL.md
 │       ├── pdf-whitepaper-processor/
